@@ -51,6 +51,6 @@ target_compile_definitions(cpugrad PUBLIC CPUGRAD_FFT_${CPUGRAD_FFT})
 
 target_link_libraries(cpugrad PUBLIC NeuralAudio)
 
-source_group(cpugrad ${CMAKE_CURRENT_SOURCE_DIR} FILES ${SOURCES})
+source_group(cpugrad FILES ${SOURCES})
 
 add_subdirectory(cpugrad-test cpugrad-test)

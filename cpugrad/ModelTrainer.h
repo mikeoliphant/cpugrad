@@ -136,6 +136,16 @@ namespace cpugrad
 				this->epochCallback = std::move(callback);
 			}
 
+			// Weights for TrainModel() to start from, in GetWeights() order, instead of random ones. An empty vector (the
+			// default) means random weights. Throws std::invalid_argument if the count doesn't match the model.
+			void SetInitialWeights(std::vector<float> weights)
+			{
+				if (!weights.empty() && (weights.size() != modelBackprop->GetNumWeights()))
+					throw std::invalid_argument(std::format("{} initial weights given, but the model has {}", weights.size(), modelBackprop->GetNumWeights()));
+
+				initialWeights = std::move(weights);
+			}
+
 			std::vector<float>& GetBestWeights()
 			{
 				return bestWeights;
@@ -172,7 +182,16 @@ namespace cpugrad
 				epochsCompleted = 0;
 				bestEpoch = 0;
 
-				modelBackprop->RandomizeWeights(rand);
+				if (initialWeights.empty())
+				{
+					modelBackprop->RandomizeWeights(rand);
+				}
+				else
+				{
+					auto it = initialWeights.begin();
+
+					modelBackprop->SetWeights(it);
+				}
 
 				size_t receptiveField = modelBackprop->GetReceptiveField();
 
@@ -429,6 +448,7 @@ namespace cpugrad
 			LossEvalType lossEvalFunction;
 			size_t maxEpochs = 1000;
 			std::vector<float> bestWeights;
+			std::vector<float> initialWeights;	// empty: start from random weights
 			double minLoss;
 			std::function<bool(size_t epoch, double loss)> epochCallback;
 	};
