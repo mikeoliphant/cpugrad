@@ -11,6 +11,7 @@
 
 #include "BatchBuffer.h"
 #include "Platform.h"
+#include "WorkerPool.h"
 #include "Optimizer.h"
 #include "Loss.h"
 #include "MrStft.h"
@@ -220,48 +221,10 @@ namespace cpugrad
 
 				double lossScale = 1.0f;
 
-				// Each worker has a thread that runs one task per round. runOnWorkers() sets the task and runs a round
-				// on all workers, returning when they have all finished.
+				// Each worker has a thread that runs one task per round, until the pool goes out of scope
 				const size_t numWorkers = modelTrainerWorkers.size();
 
-				std::function<void(Worker& worker, size_t workerIndex)> workerTask;
-
-				std::barrier startBarrier(numWorkers + 1);
-				std::barrier finishBarrier(numWorkers + 1);
-
-				auto runOnWorkers = [&](std::function<void(Worker&, size_t)> task)
-				{
-					workerTask = std::move(task);
-
-					startBarrier.arrive_and_wait();
-					finishBarrier.arrive_and_wait();
-				};
-
-				std::vector<std::jthread> threads;
-
-				threads.reserve(numWorkers);
-
-				for (size_t w = 0; w < numWorkers; w++)
-				{
-					threads.emplace_back([&, w](std::stop_token stop)
-					{
-						Worker& worker = *modelTrainerWorkers[w];
-
-						worker.PinThread();
-
-						while (true)
-						{
-							startBarrier.arrive_and_wait();
-
-							if (stop.stop_requested())
-								break;
-
-							workerTask(worker, w);
-
-							finishBarrier.arrive_and_wait();
-						}
-					});
-				}
+				WorkerPoolT<Worker> workerPool(modelTrainerWorkers);
 
 				for (size_t epoch = 0; epoch < maxEpochs; epoch++)
 				{
@@ -307,7 +270,7 @@ namespace cpugrad
 
 						auto trainStart = Clock::now();
 
-						runOnWorkers([&](Worker& worker, size_t) { worker.TrainBatches(input, target, lossScale); });
+						workerPool.Run([&](Worker& worker, size_t) { worker.TrainBatches(input, target, lossScale); });
 
 						trainDuration += (Clock::now() - trainStart);
 
@@ -334,12 +297,12 @@ namespace cpugrad
 						modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
 					}
 
-					runOnWorkers([&](Worker& worker, size_t w) { worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, w, numWorkers); });
+					workerPool.Run([&](Worker& worker, size_t w) { worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, w, numWorkers); });
 
 					double verifyTime = std::chrono::duration<double>(Clock::now() - verifyStart).count();
 
 					// The training loss on the validation data, for display (MR-STFT over 9 s takes a while, so split it across workers)
-					double trainingLoss = MeanLossOnWorkers(runOnWorkers, verifyOutput.data() + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField);
+					double trainingLoss = MeanLossOnWorkers(workerPool, verifyOutput.data() + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField);
 
 					double epochTime = std::chrono::duration<double>(Clock::now() - epochStart).count();
 
@@ -391,14 +354,6 @@ namespace cpugrad
 
 					learningRate *= learningRateDecay;
 				}
-
-				// Release the threads from their start barrier with the stop flag set, so they exit
-				for (auto& t : threads)
-				{
-					t.request_stop();
-				}
-
-				startBarrier.arrive_and_wait();
 			}
 
 			void TrainIdentity(std::vector<float>& data)
@@ -420,8 +375,7 @@ namespace cpugrad
 			using Worker = TrainerWorkerT<T, ModelType>;
 
 			// Mean training loss, split across the workers (each with its own loss instance) if the loss supports it
-			template <typename RunOnWorkers>
-			double MeanLossOnWorkers(RunOnWorkers& runOnWorkers, const T* output, const T* target, size_t numSamples)
+			double MeanLossOnWorkers(WorkerPoolT<Worker>& workerPool, const T* output, const T* target, size_t numSamples)
 			{
 				const size_t numStats = lossFunction->GetNumMeanStatistics();
 
@@ -432,7 +386,7 @@ namespace cpugrad
 
 				std::vector<std::vector<double>> workerStats(numWorkers, std::vector<double>(numStats, 0.0));
 
-				runOnWorkers([&](Worker& worker, size_t w) { worker.GetLoss().AccumulateMeanStatistics(output, target, numSamples, w, numWorkers, workerStats[w].data()); });
+				workerPool.Run([&](Worker& worker, size_t w) { worker.GetLoss().AccumulateMeanStatistics(output, target, numSamples, w, numWorkers, workerStats[w].data()); });
 
 				std::vector<double> stats(numStats, 0.0);
 

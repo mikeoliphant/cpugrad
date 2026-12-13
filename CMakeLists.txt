@@ -40,6 +40,7 @@ set(SOURCES
 	cpugrad/Optimizer.h
 	cpugrad/BatchBuffer.h
 	cpugrad/Platform.h
+	cpugrad/WorkerPool.h
 	${FFT_SOURCES})
 
 add_library(cpugrad ${SOURCES})
