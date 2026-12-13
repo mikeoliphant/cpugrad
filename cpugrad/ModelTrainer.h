@@ -136,6 +136,18 @@ namespace cpugrad
 				this->epochCallback = std::move(callback);
 			}
 
+			// The learning rate for TrainModel()'s first epoch (it then decays by GetLearningRateDecay() each epoch)
+			void SetLearningRate(float learningRate)
+			{
+				initialLearningRate = learningRate;
+			}
+
+			// The factor the learning rate is multiplied by after each epoch (1 for a constant learning rate)
+			void SetLearningRateDecay(float decay)
+			{
+				learningRateDecay = decay;
+			}
+
 			// Weights for TrainModel() to start from, in GetWeights() order, instead of random ones. An empty vector (the
 			// default) means random weights. Throws std::invalid_argument if the count doesn't match the model.
 			void SetInitialWeights(std::vector<float> weights)
