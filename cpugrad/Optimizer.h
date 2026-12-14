@@ -57,6 +57,27 @@ namespace cpugrad
 				return numWeights;
 			}
 
+			// Adam's state (moments and timestep), for saving and restoring training checkpoints
+			std::vector<T>& GetFirstMoment()
+			{
+				return m;
+			}
+
+			std::vector<T>& GetSecondMoment()
+			{
+				return v;
+			}
+
+			size_t GetTimestep() const
+			{
+				return t;
+			}
+
+			void SetTimestep(size_t timestep)
+			{
+				t = timestep;
+			}
+
 			double GetSumSquareDWeights()
 			{
 				double totalSumSq = 0.0;
@@ -102,8 +123,8 @@ namespace cpugrad
 		private:
 			T* weights;
 			T* dWeights;
-			std::vector<T> v;	// First moment vector (moving average of gradients)
-			std::vector<T> m;	// Second moment vector (moving average of squared gradients)
+			std::vector<T> v;	// Second moment vector (moving average of squared gradients)
+			std::vector<T> m;	// First moment vector (moving average of gradients)
 			size_t t = 0;	// Timestep counter
 			size_t numWeights;
 	};
