@@ -11,8 +11,16 @@
 #include <numbers>
 #include <stdexcept>
 
+#include "AudioDsp/AlignedVector.h"
+#include "AudioDsp/RealFFT.h"
+
 #include "Loss.h"
-#include "Fft.h"
+
+// The FFTs are double precision even though the audio is float. With float FFTs, 100-epoch A2 models came out measurably
+// less accurate (mean ESR ~0.000184 vs ~0.000127-0.000151 over 3 seeds), apparently from FFT rounding error in quiet
+// bins, which the log-magnitude loss weights most.
+using StftSample = double;
+using StftBin = std::complex<StftSample>;
 
 struct StftWindowConfig
 {
@@ -23,7 +31,7 @@ struct StftWindowConfig
 
 // STFT framing (Hann window, overlap-add) for one resolution. Frames read from, and write their gradient into, an
 // already reflect-padded signal (padded by GetPadSize() = FftSize / 2 on each side). Buffers are passed in by the caller:
-// the FFT input/output are GetFftSize() floats and the spectrum GetFreqBins() bins, aligned to cpugrad::Fft::RequiredAlignment.
+// the FFT input/output are GetFftSize() samples and the spectrum GetFreqBins() bins, in AudioDsp::AlignedVectors.
 template <typename T>
 class StftFrameProcessor
 {
@@ -68,42 +76,40 @@ public:
 
     // Zeroes the FFT input buffer. ForwardFrame() only rewrites the window part, so this is needed once per resolution
     // (not per frame), as long as the buffer isn't used for anything else in between.
-    void ClearFftInput(float* fftInput) const
+    void ClearFftInput(StftSample* fftInput) const
     {
-        std::fill(fftInput, fftInput + fftSize, 0.0f);
+        std::fill(fftInput, fftInput + fftSize, StftSample(0));
     }
 
     // Windows one frame into fftInput and transforms it into spectrum. frameSamples points at the frame's first sample
     // in the padded signal.
-    void ForwardFrame(const float* __restrict frameSamples, float* __restrict fftInput, std::complex<float>* spectrum)
+    void ForwardFrame(const float* __restrict frameSamples, StftSample* __restrict fftInput, StftBin* spectrum)
     {
         const float* __restrict windowSamples = frameSamples + frameOffset;
-        float* __restrict windowDest = fftInput + frameOffset;
+        StftSample* __restrict windowDest = fftInput + frameOffset;
 
         for (size_t i = 0; i < windowSize; ++i)
         {
-            windowDest[i] = windowSamples[i] * hannWindow[i];
+            windowDest[i] = static_cast<StftSample>(windowSamples[i]) * hannWindow[i];
         }
 
-        fft.Forward(fftInput, spectrum);
+        fft.Forward({ fftInput, fftSize }, { spectrum, freqBins });
     }
 
     // Transforms one frame's gradient spectrum back into fftOutput and overlap-adds it into the padded gradient, from the
-    // frame's first sample (frameGradient). gradSpectrum is used as scratch space.
-    void BackwardFrame(float* __restrict frameGradient, std::complex<float>* gradSpectrum, float* __restrict fftOutput, double externalScale)
+    // frame's first sample (frameGradient).
+    void BackwardFrame(float* __restrict frameGradient, StftBin* gradSpectrum, StftSample* __restrict fftOutput, double externalScale)
     {
-        fft.Inverse(gradSpectrum, fftOutput);
+        fft.Inverse({ gradSpectrum, freqBins }, { fftOutput, fftSize });
 
-        const double scale = externalScale * fft.InverseScale();
+        const double scale = externalScale * fft.GetInverseScale();
 
-        const float* __restrict windowResult = fftOutput + frameOffset;
+        const StftSample* __restrict windowResult = fftOutput + frameOffset;
         float* __restrict windowGradient = frameGradient + frameOffset;
 
         for (size_t i = 0; i < windowSize; ++i)
         {
-            float windowedGradSample = windowResult[i] * hannWindow[i];
-
-            windowGradient[i] += static_cast<float>(windowedGradSample * scale);
+            windowGradient[i] += static_cast<float>(windowResult[i] * hannWindow[i] * scale);
         }
     }
 
@@ -130,7 +136,7 @@ private:
     size_t paddedLength;
     size_t outputFrames;
 
-    cpugrad::Fft fft;
+    AudioDsp::RealFFT<StftSample> fft;
     std::vector<float> hannWindow;
 };
 
@@ -151,17 +157,17 @@ private:
     // The output, target and gradient are reflect-padded once, by maxPad (half the largest FFT size). Reflect padding
     // nests, so a resolution with a smaller pad p finds its padded signal at offset maxPad - p.
     size_t maxPad = 0;
-    cpugrad::FftVector<float> paddedOutput;
-    cpugrad::FftVector<float> paddedTarget;
-    cpugrad::FftVector<float> paddedGradient;
+    std::vector<float> paddedOutput;
+    std::vector<float> paddedTarget;
+    std::vector<float> paddedGradient;
 
     // FFT working buffers, sized for the largest FFT. The input and output are separate so the input's zeros outside
     // the window survive from frame to frame.
-    cpugrad::FftVector<float> fftInput;
-    cpugrad::FftVector<float> fftOutput;
-    cpugrad::FftVector<std::complex<float>> targetSpectrum;
-    cpugrad::FftVector<std::complex<float>> outputSpectrum;
-    cpugrad::FftVector<std::complex<float>> gradSpectrum;
+    AudioDsp::AlignedVector<StftSample> fftInput;
+    AudioDsp::AlignedVector<StftSample> fftOutput;
+    AudioDsp::AlignedVector<StftBin> targetSpectrum;
+    AudioDsp::AlignedVector<StftBin> outputSpectrum;
+    AudioDsp::AlignedVector<StftBin> gradSpectrum;
 
     const T epsilon = static_cast<T>(1e-8);
     // Spectral convergence defaults to off for training: per-segment SC blows up on near-silent segments,
@@ -274,17 +280,18 @@ public:
                 processor.ForwardFrame(paddedTarget.data() + frameStart, fftInput.data(), targetSpectrum.data());
                 processor.ForwardFrame(paddedOutput.data() + frameStart, fftInput.data(), outputSpectrum.data());
 
-                // Interleaved real/imaginary values. The gradient gets its own buffer, so the loop can vectorize.
-                const float* __restrict tgt = reinterpret_cast<const float*>(targetSpectrum.data());
-                const float* __restrict out = reinterpret_cast<const float*>(outputSpectrum.data());
-                float* __restrict grad = reinterpret_cast<float*>(gradSpectrum.data());
+                // Interleaved real/imaginary values. The gradient gets its own buffer, so the loop can vectorize. Only the
+                // FFTs need double precision, so the math here is float.
+                const StftSample* __restrict tgt = reinterpret_cast<const StftSample*>(targetSpectrum.data());
+                const StftSample* __restrict out = reinterpret_cast<const StftSample*>(outputSpectrum.data());
+                StftSample* __restrict grad = reinterpret_cast<StftSample*>(gradSpectrum.data());
 
                 for (size_t k = 0; k < freqBins; k++)
                 {
-                    const float outReal = out[2 * k];
-                    const float outImag = out[2 * k + 1];
-                    const float tReal = tgt[2 * k];
-                    const float tImag = tgt[2 * k + 1];
+                    const float outReal = static_cast<float>(out[2 * k]);
+                    const float outImag = static_cast<float>(out[2 * k + 1]);
+                    const float tReal = static_cast<float>(tgt[2 * k]);
+                    const float tImag = static_cast<float>(tgt[2 * k + 1]);
 
                     const float outputPower = outReal * outReal + outImag * outImag;
                     const float targetPower = tReal * tReal + tImag * tImag;
@@ -308,8 +315,8 @@ public:
 
                 // The inverse real FFT weights DC and Nyquist by 1/N but interior bins by 2/N.
                 // After the N/2 scale above, DC and Nyquist need doubling to get the full gradient.
-                gradSpectrum[0].real(gradSpectrum[0].real() * 2.0f);
-                gradSpectrum[freqBins - 1].real(gradSpectrum[freqBins - 1].real() * 2.0f);
+                gradSpectrum[0].real(gradSpectrum[0].real() * 2.0);
+                gradSpectrum[freqBins - 1].real(gradSpectrum[freqBins - 1].real() * 2.0);
 
                 processor.BackwardFrame(paddedGradient.data() + frameStart, gradSpectrum.data(), fftOutput.data(), globalScale);
             }
@@ -419,8 +426,8 @@ private:
 
             for (size_t k = 0; k < freqBins; k++)
             {
-                const std::complex<float> t = targetSpectrum[k];
-                const std::complex<float> o = outputSpectrum[k];
+                const std::complex<float> t(targetSpectrum[k]);
+                const std::complex<float> o(outputSpectrum[k]);
 
                 float targetPower = t.real() * t.real() + t.imag() * t.imag();
                 float outputPower = o.real() * o.real() + o.imag() * o.imag();
@@ -441,7 +448,7 @@ private:
 
     // Fills dest with positions [spanStart, spanEnd) of the signal reflect-padded by maxPad on each side
     // (like torch's reflect padding: the edge sample itself isn't repeated)
-    void PadSignal(const T* signal, size_t numSamples, size_t spanStart, size_t spanEnd, cpugrad::FftVector<float>& dest) const
+    void PadSignal(const T* signal, size_t numSamples, size_t spanStart, size_t spanEnd, std::vector<float>& dest) const
     {
         if (maxPad >= numSamples)
             throw std::invalid_argument("MR-STFT needs more samples than half its largest FFT size, for reflect padding");

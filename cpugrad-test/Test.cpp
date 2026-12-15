@@ -99,8 +99,8 @@ void STFTTestTorch()
 		paddedTarget[pos] = targetVec[index];
 	}
 
-	cpugrad::FftVector<float> frameData(fft_size);
-	cpugrad::FftVector<std::complex<float>> spectrum(num_bins);
+	AudioDsp::AlignedVector<StftSample> frameData(fft_size);
+	AudioDsp::AlignedVector<StftBin> spectrum(num_bins);
 
 	cpugradStft.ClearFftInput(frameData.data());
 
