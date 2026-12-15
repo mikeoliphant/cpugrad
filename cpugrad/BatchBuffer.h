@@ -21,11 +21,12 @@ namespace cpugrad
             {
             }
 
-		    template <int Channels>
-            void GetBuffer(ChannelBufferDynamic<T, Channels>& buf, size_t numCols)
+		    // BufferT is usually T, but doesn't have to be (FftConv1DBackpropT's spectra are complex)
+		    template <int Channels, typename BufferT>
+            void GetBuffer(ChannelBufferDynamic<BufferT, Channels>& buf, size_t numCols)
 		    {
                 if (buf.GetNumCols() == 0)
-                    buf = ChannelBufferDynamic<T, Channels>(static_cast<T*>(stepArena.allocate(Channels * numCols * sizeof(T), CHANNEL_BUFFER_ALIGN)), numCols);
+                    buf = ChannelBufferDynamic<BufferT, Channels>(static_cast<BufferT*>(stepArena.allocate(Channels * numCols * sizeof(BufferT), CHANNEL_BUFFER_ALIGN)), numCols);
 		    }
 
             template <int Channels>
