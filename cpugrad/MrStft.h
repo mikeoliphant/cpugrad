@@ -22,6 +22,13 @@
 using StftSample = double;
 using StftBin = std::complex<StftSample>;
 
+// The log-magnitude floor that training and evaluation use by default, in dB relative to a full-scale sine, for a target
+// normalized to -18 dBFS RMS. See MultiResolutionStftLossT::SetFloor().
+constexpr double MrStftDefaultFloorDb = -90.0;
+
+// Low enough to have no effect
+constexpr double MrStftNoFloorDb = -300.0;
+
 struct StftWindowConfig
 {
     size_t FftSize;
@@ -175,6 +182,8 @@ private:
     double specWeight = 0.0;
     double logMagWeight = 1.0;
 
+    double floorDb = MrStftNoFloorDb;    // off by default, like auraloss
+
 public:
     MultiResolutionStftLossT(std::vector<StftWindowConfig> configs = { { 2048, 240, 1200 }, { 1024, 120, 600 }, {512, 50, 240} }) :
         configurations(configs)
@@ -218,6 +227,15 @@ public:
     {
         this->specWeight = specWeight;
         this->logMagWeight = logMagWeight;
+    }
+
+    // Sets a soft floor for the log-magnitude part, in dB relative to a full-scale sine: it compares log(sqrt(|X|^2 + f^2))
+    // instead of log(|X|), where f is the floor's magnitude. Bins well above the floor aren't affected, and bins below it
+    // fade out. Without it, the quietest bins dominate the gradient (it's proportional to 1/|X|), and rounding-size errors
+    // in them are enough to change it. MrStftNoFloorDb turns it off.
+    void SetFloor(double floorDb)
+    {
+        this->floorDb = floorDb;
     }
 
     void ComputeLoss(const T* __restrict output, const T* __restrict target, T* __restrict outGradient, size_t numSamples, double scaleFactor) override
@@ -265,10 +283,11 @@ public:
             double safe_denominator = std::max(denominator, static_cast<double>(epsilon));
 
             // d(loss)/d|X| = scDiffScale * (|X| - |T|) + logScale * sign(|X| - |T|) / |X|, where X is the output's and T the
-            // target's spectrum. Both scales include the N/2 factor for the inverse FFT's scaling.
+            // target's spectrum. The floor then scales down the second term. Both scales include the N/2 factor for the inverse FFT's scaling.
             const float scDiffScale = static_cast<float>(specWeight * (static_cast<double>(fftSize) * 0.5) / safe_denominator);
             const float logScale = static_cast<float>(logMagWeight * (static_cast<double>(fftSize) * 0.5) / logDenom);
             const float eps = static_cast<float>(epsilon);
+            const float floorPower = GetFloorPower(c);
 
             processor.ClearFftInput(fftInput.data());
 
@@ -300,11 +319,15 @@ public:
                     const float targetMag = std::sqrt(std::max(targetPower, eps));
                     const float invOutputMag = 1.0f / outputMag;
 
+                    // How much the floor reduces the log-magnitude gradient: 1 for loud bins, towards 0 below the floor
+                    const float clampedPower = std::max(outputPower, eps);
+                    const float floorScale = clampedPower / (clampedPower + floorPower);
+
                     const float magDiff = outputMag - targetMag;
                     const float sign = (magDiff > 0.0f) ? 1.0f : ((magDiff < 0.0f) ? -1.0f : 0.0f);
 
                     // Match torch clamp(power, eps) backward: no gradient flows through clamped bins
-                    const float dLossDMag = (outputPower >= eps) ? ((scDiffScale * magDiff) + (logScale * sign * invOutputMag)) : 0.0f;
+                    const float dLossDMag = (outputPower >= eps) ? ((scDiffScale * magDiff) + (logScale * sign * invOutputMag * floorScale)) : 0.0f;
 
                     // d|X|/dX = X / |X|
                     const float gradScale = dLossDMag * invOutputMag;
@@ -400,6 +423,16 @@ public:
     }
 
 private:
+    // The floor's power in resolution c's spectra. A full-scale sine's peak bin has half the window's sum as its magnitude,
+    // and a Hann window's sum is half its size.
+    float GetFloorPower(size_t c) const
+    {
+        const double sineMagnitude = static_cast<double>(configurations[c].WindowSize) * 0.25;
+        const double floorMagnitude = sineMagnitude * std::pow(10.0, floorDb / 20.0);
+
+        return static_cast<float>(floorMagnitude * floorMagnitude);
+    }
+
     // Position of frame "frame" of resolution c in the maxPad-padded signal, relative to a buffer that starts at
     // padded position bufferStart
     size_t FrameStart(size_t c, size_t frame, size_t bufferStart) const
@@ -415,6 +448,9 @@ private:
 
         StftFrameProcessor<T>& processor = *stftProcessors[c];
 
+        const float eps = static_cast<float>(epsilon);
+        const float floorPower = GetFloorPower(c);
+
         processor.ClearFftInput(fftInput.data());
 
         for (size_t frame = firstFrame; frame < endFrame; frame++)
@@ -429,17 +465,17 @@ private:
                 const std::complex<float> t(targetSpectrum[k]);
                 const std::complex<float> o(outputSpectrum[k]);
 
-                float targetPower = t.real() * t.real() + t.imag() * t.imag();
-                float outputPower = o.real() * o.real() + o.imag() * o.imag();
+                float targetPower = std::max(t.real() * t.real() + t.imag() * t.imag(), eps);
+                float outputPower = std::max(o.real() * o.real() + o.imag() * o.imag(), eps);
 
-                float targetMag = std::sqrt(std::max(targetPower, static_cast<float>(epsilon)));
-                float outputMag = std::sqrt(std::max(outputPower, static_cast<float>(epsilon)));
+                float targetMag = std::sqrt(targetPower);
+                float outputMag = std::sqrt(outputPower);
 
                 float magDiff = targetMag - outputMag;
                 metrics.FrobeniusDiff += magDiff * magDiff;
                 metrics.FrobeniusTarget += targetMag * targetMag;
 
-                metrics.L1LogDiff += std::abs(std::log(targetMag) - std::log(outputMag));
+                metrics.L1LogDiff += std::abs(std::log(std::sqrt(targetPower + floorPower)) - std::log(std::sqrt(outputPower + floorPower)));
             }
         }
 

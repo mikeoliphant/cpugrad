@@ -15,7 +15,7 @@
 #include "Loss.h"
 #include "MrStft.h"
 
-// Loss configuration from a string, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1"
+// Loss configuration from a string, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1:floor=-90"
 //
 //   spec := term ("," term)*
 //   term := name [":" weight] (":" key "=" value)*
@@ -48,7 +48,7 @@ namespace cpugrad
 		{
 			{ "mse", "mean squared error", {} },
 			{ "esr", "error-to-signal ratio", {} },
-			{ "mrstft", "multi-resolution STFT (sc = spectral convergence weight, logmag = log-magnitude weight)", { { "sc", 0.0 }, { "logmag", 1.0 } } },
+			{ "mrstft", "multi-resolution STFT (sc = spectral convergence weight, logmag = log-magnitude weight, floor = level in dBFS below which log-magnitude errors fade out, -300 for none)", { { "sc", 0.0 }, { "logmag", 1.0 }, { "floor", MrStftDefaultFloorDb } } },
 		};
 
 		return lossTypes;
@@ -121,10 +121,10 @@ namespace cpugrad
 			return value;
 		}
 
-		// Shortest %g-style form that reads back as the same value (so 0.0005 prints as "0.0005", not "5e-04")
+		// Short %g-style form that reads back as the same value (so 0.0005 prints as "0.0005" and -90 as "-90", not "-9e+01")
 		inline std::string FormatNumber(double value)
 		{
-			for (int precision = 1; precision < 17; precision++)
+			for (int precision = 6; precision < 17; precision++)
 			{
 				std::string str = std::format("{:.{}g}", value, precision);
 
@@ -216,6 +216,9 @@ namespace cpugrad
 				}
 
 				term.Params[key] = ParseNumber(Trim(fields[f].substr(equals + 1)), term.Name + " parameter " + key);
+
+				if ((key == "floor") && (term.Params[key] >= 0))
+					throw std::invalid_argument(term.Name + " parameter floor is in dBFS, so it must be negative (-300 turns it off)");
 			}
 
 			for (auto& other : spec)
@@ -241,7 +244,7 @@ namespace cpugrad
 		return spec;
 	}
 
-	// Canonical form with every parameter shown, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1". It parses back to the same spec.
+	// Canonical form with every parameter shown, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1:floor=-90". It parses back to the same spec.
 	inline std::string FormatLossSpec(const LossSpec& spec)
 	{
 		std::string str;
@@ -295,6 +298,7 @@ namespace cpugrad
 			auto loss = std::make_unique<MultiResolutionStftLossT<T>>();
 
 			loss->SetWeights(param("sc"), param("logmag"));
+			loss->SetFloor(param("floor"));
 
 			return loss;
 		}
