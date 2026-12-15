@@ -15,7 +15,7 @@
 #include "Loss.h"
 #include "MrStft.h"
 
-// Loss configuration from a string, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1:floor=-90"
+// Loss configuration from a string, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1:floor=-300"
 //
 //   spec := term ("," term)*
 //   term := name [":" weight] (":" key "=" value)*
@@ -48,7 +48,7 @@ namespace cpugrad
 		{
 			{ "mse", "mean squared error", {} },
 			{ "esr", "error-to-signal ratio", {} },
-			{ "mrstft", "multi-resolution STFT (sc = spectral convergence weight, logmag = log-magnitude weight, floor = level in dBFS below which log-magnitude errors fade out, -300 for none)", { { "sc", 0.0 }, { "logmag", 1.0 }, { "floor", MrStftDefaultFloorDb } } },
+			{ "mrstft", "multi-resolution STFT (sc = spectral convergence weight, logmag = log-magnitude weight, floor = level in dBFS below which log-magnitude errors fade out, -300 for none)", { { "sc", 0.0 }, { "logmag", 1.0 }, { "floor", MrStftNoFloorDb } } },
 		};
 
 		return lossTypes;
@@ -244,7 +244,7 @@ namespace cpugrad
 		return spec;
 	}
 
-	// Canonical form with every parameter shown, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1:floor=-90". It parses back to the same spec.
+	// Canonical form with every parameter shown, e.g. "mse:1,mrstft:0.0005:sc=0:logmag=1:floor=-300". It parses back to the same spec.
 	inline std::string FormatLossSpec(const LossSpec& spec)
 	{
 		std::string str;

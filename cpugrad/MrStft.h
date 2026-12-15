@@ -22,11 +22,7 @@
 using StftSample = double;
 using StftBin = std::complex<StftSample>;
 
-// The log-magnitude floor that training and evaluation use by default, in dB relative to a full-scale sine, for a target
-// normalized to -18 dBFS RMS. See MultiResolutionStftLossT::SetFloor().
-constexpr double MrStftDefaultFloorDb = -90.0;
-
-// Low enough to have no effect
+// A log-magnitude floor low enough to have no effect. See MultiResolutionStftLossT::SetFloor().
 constexpr double MrStftNoFloorDb = -300.0;
 
 struct StftWindowConfig
