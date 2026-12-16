@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BackpropModel.h"
+#include "PaddedWeights.h"
 
 namespace cpugrad
 {
@@ -38,7 +39,13 @@ namespace cpugrad
 		{
 			assert((input.GetNumCols() == dOutput.GetNumCols()) && (input.GetNumCols() == dInput.GetNumCols()));
 
-			dInput.GetEigenMap().noalias() = weights.GetEigenMapConst().transpose() * dOutput.GetEigenMapConst();
+			PaddedWeightsT<T, OutChannels, InChannels, 1> transposedWeights;
+
+			for (int i = 0; i < OutChannels; i++)
+				for (int j = 0; j < InChannels; j++)
+					transposedWeights(0, j, i) = weights(i, j);
+
+			transposedWeights.template Process<EOutputInit::Zero>(dOutput.GetDataConst(), dInput.GetData(), 1, dOutput.GetNumCols());
 
 			ComputeDW(dOutput.GetDataConst(), input.GetDataConst(), dWeights.GetData(), dOutput.GetNumCols());
 

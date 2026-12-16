@@ -7,6 +7,7 @@
 #include "ChannelBuffer.h"
 #include "MatMul.h"
 #include "Optimizer.h"
+#include "OuterProduct.h"
 
 #define MATMUL(output, input, mult, numSamples) \
 		if constexpr (MatMul<T, InChannels, OutChannels>::HasKernel()) \
@@ -41,23 +42,6 @@
 			auto outBlock = output.GetEigenMap(); \
 			\
 			outBlock.noalias() = (mult.GetEigenMapConst() * input.GetEigenMapConst()).colwise() + bias; \
-		}
-
-#define MATMUL_ACC(output, input, mult, numSamples) \
-		if constexpr (MatMul<T, InChannels, OutChannels>::HasKernel()) \
-		{ \
-			const T* inputPtr = input.GetDataConst(); \
-			const T* multPtr = mult.GetDataConst(); \
-			\
-			T* outputPtr = output.GetData(); \
-			\
-			MatMul<T, InChannels, OutChannels>::MultiplyAccumlulate(inputPtr, outputPtr, multPtr, numSamples); \
-		} \
-		else \
-		{ \
-			auto outBlock = output.GetEigenMap(); \
-			\
-			outBlock.noalias() += mult.GetEigenMapConst() * input.GetEigenMapConst(); \
 		}
 
 
@@ -210,31 +194,10 @@ namespace cpugrad
 			}
 
 		protected:
-			// Tried 4 interleaved accumulator sets for small (<=16 weight) matrices: only ~6% faster 3ch backward (1 thread), ~2% per epoch at 8 threads, so not kept
-			void ComputeDW(const float* outPtr, const float* inPtr, float* dWPtr, size_t N)
+			// Adds to the weight gradients
+			void ComputeDW(const T* outPtr, const T* inPtr, T* dWPtr, size_t N)
 			{
-				float dWLocal[OutChannels * InChannels] = { 0.0f };
-
-				for (size_t t = 0; t < N; t++)
-				{
-					const float* outT = outPtr + (t * OutChannels);
-					const float* inT = inPtr + (t * InChannels);
-
-					for (int j = 0; j < InChannels; j++)
-					{
-						const float xVal = inT[j];
-
-						for (int i = 0; i < OutChannels; i++)
-						{
-							dWLocal[i + j * OutChannels] += outT[i] * xVal;
-						}
-					}
-				}
-
-				for (int k = 0; k < OutChannels * InChannels; k++)
-				{
-					dWPtr[k] += dWLocal[k];
-				}
+				AccumulateWeightGradients<T, InChannels, OutChannels>(outPtr, inPtr, dWPtr, N);
 			}
 	};
 

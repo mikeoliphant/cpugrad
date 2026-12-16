@@ -1,6 +1,7 @@
 #pragma once
 
 #include "BackpropModel.h"
+#include "PaddedWeights.h"
 
 namespace cpugrad
 {
@@ -21,15 +22,25 @@ namespace cpugrad
 
 			const size_t numSamplesOut = output.GetNumCols();
 
-			for (size_t k = 0; k < KernelSize; k++)
+			PaddedWeightsT<T, InChannels, OutChannels, KernelSize> paddedWeights;
+
+			for (int k = 0; k < KernelSize; k++)
+				for (int j = 0; j < InChannels; j++)
+					for (int i = 0; i < OutChannels; i++)
+						paddedWeights(k, i, j) = weights[k](i, j);
+
+			// In blocks, so that the output is still in the L1 cache when the bias is added
+			for (size_t start = 0; start < numSamplesOut; start += ForwardBlockSize)
 			{
-				const int inputOffset = Dilation * (int)k;
+				const size_t numSamples = std::min(ForwardBlockSize, numSamplesOut - start);
 
-				MATMUL_ACC(output, input.Slice(inputOffset, numSamplesOut), this->weights[k], numSamplesOut)
+				auto outputBlock = output.Slice(start, numSamples);
+
+				paddedWeights.template Process<EOutputInit::Accumulate>(input.GetDataConst(start + GetReceptiveField()), outputBlock.GetData(), Dilation, numSamples);
+
+				if constexpr (DoBias)
+					outputBlock.GetEigenMap().colwise() += bias;
 			}
-
-			if constexpr (DoBias)
-				output.GetEigenMap().colwise() += bias;
 		}
 
 		void Backward(const ChannelRowSpan<T, InChannels>& input, const ChannelRowSpan<T, OutChannels>& dOutput, const ChannelRowSpan<T, InChannels>& dInput) override
@@ -54,15 +65,7 @@ namespace cpugrad
 				ComputeDW(dOutput.GetDataConst(), inBlock.GetDataConst(), dWeights[k].GetData(), numSamplesOut);
 			}
 
-			// It is faster to do two loops, since the memory regions are separate
-			for (size_t k = 0; k < KernelSize; k++)
-			{
-				const int inputOffset = Dilation * (int)k;
-
-				auto wMap = weights[k].GetEigenMapConst();
-				auto dInputMap = dInput.Slice(inputOffset, numSamplesOut).GetEigenMap();
-				dInputMap.noalias() += wMap.transpose() * dOutput.GetEigenMapConst();
-			}
+			AccumulateInputGradients(dOutput, dInput);
 		}
 
 		size_t GetNumFeatures() override
@@ -132,6 +135,59 @@ namespace cpugrad
 		}
 
 	private:
+		static constexpr size_t ForwardBlockSize = 256;
+
+		// The input gradients are a convolution of the output gradients with the transposed weights, running the other way in time:
+		// dInput[s] += sum over k of (weights[k]^T * dOutput[s - (k * Dilation)])
+		void AccumulateInputGradients(const ChannelRowSpan<T, OutChannels>& dOutput, const ChannelRowSpan<T, InChannels>& dInput)
+		{
+			const size_t numSamplesOut = dOutput.GetNumCols();
+			const size_t receptiveField = GetReceptiveField();
+
+			// Too short for any sample to be reached by the whole kernel
+			if (numSamplesOut <= receptiveField)
+			{
+				for (size_t k = 0; k < KernelSize; k++)
+					AccumulateInputGradients(k, dOutput.GetDataConst(), dInput.GetData(k * Dilation), numSamplesOut);
+
+				return;
+			}
+
+			// The samples that the whole kernel reaches
+			PaddedWeightsT<T, OutChannels, InChannels, KernelSize> transposedWeights;
+
+			for (int k = 0; k < KernelSize; k++)
+				for (int i = 0; i < OutChannels; i++)
+					for (int j = 0; j < InChannels; j++)
+						transposedWeights(KernelSize - 1 - k, j, i) = weights[k](i, j);
+
+			transposedWeights.template Process<EOutputInit::Accumulate>(dOutput.GetDataConst(receptiveField), dInput.GetData(receptiveField), Dilation, numSamplesOut - receptiveField);
+
+			// The samples at both ends, which are only reached by part of the kernel
+			for (size_t k = 0; k < KernelSize; k++)
+			{
+				const size_t offset = k * Dilation;
+
+				AccumulateInputGradients(k, dOutput.GetDataConst(), dInput.GetData(offset), receptiveField - offset);
+				AccumulateInputGradients(k, dOutput.GetDataConst(numSamplesOut - offset), dInput.GetData(numSamplesOut), offset);
+			}
+		}
+
+		// For a single kernel position
+		void AccumulateInputGradients(size_t k, const T* dOutput, T* dInput, size_t numSamples)
+		{
+			if (numSamples == 0)
+				return;
+
+			PaddedWeightsT<T, OutChannels, InChannels, 1> transposedWeights;
+
+			for (int i = 0; i < OutChannels; i++)
+				for (int j = 0; j < InChannels; j++)
+					transposedWeights(0, j, i) = weights[k](i, j);
+
+			transposedWeights.template Process<EOutputInit::Accumulate>(dOutput, dInput, 1, numSamples);
+		}
+
 		alignas(CHANNEL_BUFFER_ALIGN) std::array<ChannelBuffer<T, OutChannels, InChannels>, KernelSize> weights;
 		Eigen::Vector<T, OutChannels> bias;
 		alignas(CHANNEL_BUFFER_ALIGN) std::array<ChannelBuffer<T, OutChannels, InChannels>, KernelSize> dWeights;
