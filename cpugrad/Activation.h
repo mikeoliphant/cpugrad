@@ -28,7 +28,7 @@ namespace cpugrad
 				auto outputMap = output.GetEigenMap();
 				auto inputMap = input.GetEigenMapConst();
 
-				outputMap = (inputMap.array() < T(0.0)).select(inputMap.array() * T(0.01), inputMap.array());
+				outputMap = inputMap.cwiseMax(inputMap * NegativeSlope);	// x is the larger one if it is positive
 			}
 
 			void Backward(const ChannelRowSpan<T, Channels>& input, const ChannelRowSpan<T, Channels>& dOutput, const ChannelRowSpan<T, Channels>& dInput) override
@@ -40,13 +40,17 @@ namespace cpugrad
 				auto dOutputMap = dOutput.GetEigenMapConst();
 				auto dInputMap = dInput.GetEigenMap();
 
-				dInputMap = (inputMap.array() < T(0.0)).select(dOutputMap.array() * T(0.01), dOutputMap.array());
+				// Eigen only vectorizes select() if the comparison is typed (an array "<" gives bools)
+				dInputMap = inputMap.cwiseTypedLess(T(0.0)).select(dOutputMap * NegativeSlope, dOutputMap);
 			}
 
 			void BackwardFromOutput(const ChannelRowSpan<T, Channels>& output, const ChannelRowSpan<T, Channels>& dOutput, const ChannelRowSpan<T, Channels>& dInput)
 			{
 				Backward(output, dOutput, dInput);	// same mask, since sign(output) == sign(input)
 			}
+
+		private:
+			static constexpr T NegativeSlope = T(0.01);
 	};
 
 	// Rational tanh approximation, identical to NAM Core's fast_tanh ("Fasttanh" in .nam configs), so a model
