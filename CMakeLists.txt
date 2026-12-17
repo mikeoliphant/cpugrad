@@ -9,11 +9,6 @@ set(BUILD_RTNEURAL OFF CACHE BOOL "")
 
 add_subdirectory(deps/NeuralAudio NeuralAudio)
 
-# FFTs (MR-STFT). Skipped if the including project has already added AudioDsp.
-if (NOT TARGET AudioDsp)
-	add_subdirectory(deps/AudioDsp AudioDsp)
-endif()
-
 set(SOURCES
 	cpugrad/ModelTrainer.h
 	cpugrad/BackpropModel.h
@@ -35,7 +30,8 @@ set(SOURCES
 add_library(cpugrad INTERFACE ${SOURCES})
 target_include_directories(cpugrad INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/deps/NeuralAudio/NeuralAudio)
 
-target_link_libraries(cpugrad INTERFACE NeuralAudio AudioDsp)
+# AudioDsp, for FFTs, comes with NeuralAudio
+target_link_libraries(cpugrad INTERFACE NeuralAudio)
 
 source_group(cpugrad FILES ${SOURCES})
 
