@@ -127,4 +127,80 @@ namespace cpugrad
 			static constexpr T F = T(0.814642734961073);
 	};
 
+	enum class ActivationType
+	{
+		LeakyReLU,
+		FastTanh
+	};
+
+	// An activation chosen at run time. The choice is made once per call, not per sample: each activation has its own
+	// compiled loops, called directly (not through a virtual function).
+	template <typename T, int Channels>
+	class ActivationT : public BackpropModelT<T, Channels, Channels>
+	{
+		public:
+			explicit ActivationT(ActivationType type) :
+				type(type)
+			{
+			}
+
+			ActivationType GetType() const
+			{
+				return type;
+			}
+
+			// Whether BackwardFromOutput() can be used, so the pre-activation values don't have to be kept
+			bool CanBackwardFromOutput() const
+			{
+				switch (type)
+				{
+					case ActivationType::FastTanh:
+						return FastTanhT<T, Channels>::CanBackwardFromOutput;
+					case ActivationType::LeakyReLU:
+						break;
+				}
+
+				return LeakyReLUT<T, Channels>::CanBackwardFromOutput;
+			}
+
+			void Forward(const ChannelRowSpan<T, Channels>& input, const ChannelRowSpan<T, Channels>& output) override
+			{
+				switch (type)
+				{
+					case ActivationType::LeakyReLU:
+						leakyReLU.Forward(input, output);
+						break;
+					case ActivationType::FastTanh:
+						fastTanh.Forward(input, output);
+						break;
+				}
+			}
+
+			void Backward(const ChannelRowSpan<T, Channels>& input, const ChannelRowSpan<T, Channels>& dOutput, const ChannelRowSpan<T, Channels>& dInput) override
+			{
+				switch (type)
+				{
+					case ActivationType::LeakyReLU:
+						leakyReLU.Backward(input, dOutput, dInput);
+						break;
+					case ActivationType::FastTanh:
+						fastTanh.Backward(input, dOutput, dInput);
+						break;
+				}
+			}
+
+			// Only if CanBackwardFromOutput()
+			void BackwardFromOutput(const ChannelRowSpan<T, Channels>& output, const ChannelRowSpan<T, Channels>& dOutput, const ChannelRowSpan<T, Channels>& dInput)
+			{
+				assert(CanBackwardFromOutput());
+
+				leakyReLU.BackwardFromOutput(output, dOutput, dInput);	// the only one that can
+			}
+
+		private:
+			ActivationType type;
+			LeakyReLUT<T, Channels> leakyReLU;
+			FastTanhT<T, Channels> fastTanh;
+	};
+
 } // namespace cpugrad

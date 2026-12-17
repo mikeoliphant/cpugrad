@@ -16,6 +16,7 @@ set(SOURCES
 	cpugrad/Dense.h
 	cpugrad/Conv1D.h
 	cpugrad/FftConv1D.h
+	cpugrad/ImpulseResponse.h
 	cpugrad/PaddedWeights.h
 	cpugrad/OuterProduct.h
 	cpugrad/Loss.h

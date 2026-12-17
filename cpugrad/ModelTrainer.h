@@ -73,7 +73,8 @@ namespace cpugrad
 			{
 			}
 
-			ModelTrainerT(size_t numThreads, const std::mt19937& rand) :
+			// createModel makes a model for each thread, for models that need constructor arguments
+			ModelTrainerT(size_t numThreads, const std::mt19937& rand, const std::function<std::unique_ptr<ModelType>()>& createModel = [] { return std::make_unique<ModelType>(); }) :
 				rand(rand),
 				lossEvalFunction()
 			{
@@ -88,7 +89,7 @@ namespace cpugrad
 
 				for (size_t w = 0; w < numThreads; w++)
 				{
-					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreIds[w], trainingSize));
+					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreIds[w], trainingSize, createModel()));
 				}
 
 				mainWorker = modelTrainerWorkers[0].get();
@@ -423,9 +424,9 @@ namespace cpugrad
 	class TrainerWorkerT : public TrainingContextT<T>
 	{
 		public:
-			TrainerWorkerT(uint32_t coreID, size_t trainingSize) :
+			TrainerWorkerT(uint32_t coreID, size_t trainingSize, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
 				coreID(coreID),
-				modelBackprop(std::make_unique<ModelType>()),
+				modelBackprop(std::move(model)),
 				optimizer(),
 				bufferArena(modelBackprop->GetMaxScratchBufferSize(trainingSize))
 			{
@@ -467,9 +468,9 @@ namespace cpugrad
 				this->optimizer.AddDWeightsTo(optimizer);
 			}
 
-			void AddWeightGradient(T* weights, T* dWeights, size_t numWeights) override
+			void AddWeightGradient(T* weights, T* dWeights, size_t numWeights, float learningRateScale = 1.0f) override
 			{
-				optimizer.AddWeightGradient(weights, dWeights, numWeights);
+				optimizer.AddWeightGradient(weights, dWeights, numWeights, learningRateScale);
 			}
 
 			void Reset()

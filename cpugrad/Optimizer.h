@@ -16,11 +16,13 @@ namespace cpugrad
 
 		virtual BatchBufferArenaT<T>& GetBufferArena() = 0;
 
-		virtual void AddWeightGradient(T* weights, T* dWeights, size_t numWeights)
+		// The learning rate is multiplied by learningRateScale for these weights
+		virtual void AddWeightGradient(T* weights, T* dWeights, size_t numWeights, float learningRateScale = 1.0f)
 		{
 			(void)weights;
 			(void)dWeights;
 			(void)numWeights;
+			(void)learningRateScale;
 		}
 	};
 
@@ -28,12 +30,13 @@ namespace cpugrad
 	class AdamWeightGradientT
 	{
 		public:
-			AdamWeightGradientT(T* weights, T* dWeights, size_t numWeights) :
+			AdamWeightGradientT(T* weights, T* dWeights, size_t numWeights, float learningRateScale = 1.0f) :
 				weights(weights),
 				dWeights(dWeights),
 				v(numWeights),
 				m(numWeights),
-				numWeights(numWeights)
+				numWeights(numWeights),
+				learningRateScale(learningRateScale)
 			{
 			}
 
@@ -98,6 +101,8 @@ namespace cpugrad
 			{
 				t++;
 
+				learningRate *= learningRateScale;
+
 				const float biasCorrection1 = 1.0f - (float)std::pow(beta1, t);
 				const float biasCorrection2 = 1.0f - (float)std::pow(beta2, t);
 
@@ -127,6 +132,7 @@ namespace cpugrad
 			std::vector<T> m;	// First moment vector (moving average of gradients)
 			size_t t = 0;	// Timestep counter
 			size_t numWeights;
+			float learningRateScale;
 	};
 
 	template <typename T>
@@ -135,11 +141,12 @@ namespace cpugrad
 		public:
 			virtual ~OptimizerT() = default;
 
-			virtual void AddWeightGradient(T* weights, T* dWeights, size_t numWeights)
+			virtual void AddWeightGradient(T* weights, T* dWeights, size_t numWeights, float learningRateScale = 1.0f)
 			{
 				(void)weights;
 				(void)dWeights;
 				(void)numWeights;
+				(void)learningRateScale;
 			}
 
 			virtual void SetLearningRate(float learningRate)
@@ -183,9 +190,9 @@ namespace cpugrad
 	class AdamOptimizerT : public OptimizerT<T>
 	{
 		public:
-			void AddWeightGradient(T* weights, T* dWeights, size_t numWeights) override
+			void AddWeightGradient(T* weights, T* dWeights, size_t numWeights, float learningRateScale = 1.0f) override
 			{
-				weightGrads.emplace_back(weights, dWeights, numWeights);
+				weightGrads.emplace_back(weights, dWeights, numWeights, learningRateScale);
 
 				this->totWeights += numWeights;
 			}

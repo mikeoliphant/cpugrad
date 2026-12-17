@@ -20,13 +20,23 @@ namespace cpugrad
 	// Backward() reuses the spectra computed by Forward(), so it must follow the Forward() call for the same input, with the
 	// weights unchanged in between. The input size is fixed by the first Forward().
 	//
+	// The kernel size is set at runtime (FftConv1DBackpropT has a fixed one). The weights are in buffers from the training
+	// context's arena, so they can only be set or read after SetTrainingContext().
+	//
 	// FftT is the FFTs' precision.
-	template <typename T, int InChannels, int OutChannels, int KernelSize, bool DoBias, typename FftT = double>
-	class FftConv1DBackpropT : public BackpropModelT<T, InChannels, OutChannels>
+	template <typename T, int InChannels, int OutChannels, bool DoBias, typename FftT = double>
+	class FftConv1DBackpropDynamicT : public BackpropModelT<T, InChannels, OutChannels>
 	{
 		using BackpropModelT<T, InChannels, OutChannels>::trainingContext;
 
 	public:
+		// The trainer's learning rate is multiplied by learningRateScale for this layer's weights
+		explicit FftConv1DBackpropDynamicT(size_t kernelSize, float learningRateScale = 1.0f) :
+			kernelSize(kernelSize),
+			learningRateScale(learningRateScale)
+		{
+		}
+
 		// Like Conv1DBackpropT, adds to the output:
 		//   output(i, t) += sum over input channels j and taps k of kernel(i, j)[k] * input(j, t + k)
 		void Forward(const ChannelRowSpan<T, InChannels>& input, const ChannelRowSpan<T, OutChannels>& output) override
@@ -105,23 +115,23 @@ namespace cpugrad
 
 		size_t GetNumFeatures() override
 		{
-			return InChannels * KernelSize;
+			return InChannels * kernelSize;
 		}
 
 		size_t GetReceptiveField() override
 		{
-			return KernelSize - 1;
+			return kernelSize - 1;
 		}
 
 		size_t GetNumWeights() override
 		{
-			return (NumKernels * KernelSize) + (DoBias ? OutChannels : 0);
+			return (NumKernels * kernelSize) + (DoBias ? OutChannels : 0);
 		}
 
 		void SetWeights(std::vector<float>::iterator& inWeights) override
 		{
 			for (auto& kernel : kernels)
-				for (size_t k = 0; k < KernelSize; k++)
+				for (size_t k = 0; k < kernelSize; k++)
 					kernel(0, k) = *(inWeights++);
 
 			if constexpr (DoBias)
@@ -134,7 +144,7 @@ namespace cpugrad
 		void GetWeights(std::vector<float>::iterator& outWeights) override
 		{
 			for (auto& kernel : kernels)
-				for (size_t k = 0; k < KernelSize; k++)
+				for (size_t k = 0; k < kernelSize; k++)
 					*(outWeights++) = kernel(0, k);
 
 			if constexpr (DoBias)
@@ -144,16 +154,31 @@ namespace cpugrad
 			}
 		}
 
+		void SetTrainingContext(TrainingContextT<T>* context) override
+		{
+			for (auto* buffers : { &kernels, &dKernels })
+			{
+				for (auto& buffer : *buffers)
+				{
+					context->GetBufferArena().GetBuffer(buffer, kernelSize);
+
+					buffer.SetZero();
+				}
+			}
+
+			BackpropModelT<T, InChannels, OutChannels>::SetTrainingContext(context);
+		}
+
 		void AddWeightGradients() override
 		{
 			for (int n = 0; n < NumKernels; n++)
 			{
-				trainingContext->AddWeightGradient(kernels[n].GetData(), dKernels[n].GetData(), KernelSize);
+				trainingContext->AddWeightGradient(kernels[n].GetData(), dKernels[n].GetData(), kernelSize, learningRateScale);
 			}
 
 			if constexpr (DoBias)
 			{
-				trainingContext->AddWeightGradient(bias.data(), dBias.data(), OutChannels);
+				trainingContext->AddWeightGradient(bias.data(), dBias.data(), OutChannels, learningRateScale);
 			}
 		}
 
@@ -226,9 +251,12 @@ namespace cpugrad
 			samples.GetEigenMap().row(channel) += (timeBuffer.Slice(samples.GetNumCols()).GetEigenMapConst() * fft.GetInverseScale()).template cast<T>();
 		}
 
+		const size_t kernelSize;
+		const float learningRateScale;
+
 		// Each kernel is stored as a one-channel signal, with a column per tap
-		alignas(CHANNEL_BUFFER_ALIGN) std::array<ChannelBuffer<T, 1, KernelSize>, NumKernels> kernels;
-		alignas(CHANNEL_BUFFER_ALIGN) std::array<ChannelBuffer<T, 1, KernelSize>, NumKernels> dKernels;
+		std::array<ChannelBufferDynamic<T, 1>, NumKernels> kernels;
+		std::array<ChannelBufferDynamic<T, 1>, NumKernels> dKernels;
 		Eigen::Vector<T, OutChannels> bias;
 		Eigen::Vector<T, OutChannels> dBias;
 
@@ -241,6 +269,16 @@ namespace cpugrad
 		std::array<ChannelBufferDynamic<Bin, 1>, InChannels> inputSpectra;
 		std::array<ChannelBufferDynamic<Bin, 1>, NumKernels> kernelSpectra;
 		std::array<ChannelBufferDynamic<Bin, 1>, OutChannels> dOutputSpectra;
+	};
+
+	template <typename T, int InChannels, int OutChannels, int KernelSize, bool DoBias, typename FftT = double>
+	class FftConv1DBackpropT : public FftConv1DBackpropDynamicT<T, InChannels, OutChannels, DoBias, FftT>
+	{
+	public:
+		FftConv1DBackpropT() :
+			FftConv1DBackpropDynamicT<T, InChannels, OutChannels, DoBias, FftT>(KernelSize)
+		{
+		}
 	};
 
 	// Conv1DBackpropT for short kernels, FftConv1DBackpropT for long ones. FFTs are already slightly faster at 16 taps (with

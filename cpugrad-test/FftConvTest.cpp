@@ -1,5 +1,5 @@
 // Checks FftConv1DBackpropT against Conv1DBackpropT (output, weight gradients and input gradients), and times both.
-// Returns 1 if they differ by more than rounding.
+// Also checks ImpulseResponseBackpropT against a direct calculation. Returns 1 if they differ by more than rounding.
 
 #include <algorithm>
 #include <chrono>
@@ -11,6 +11,7 @@
 
 #include "Conv1D.h"
 #include "FftConv1D.h"
+#include "ImpulseResponse.h"
 
 using namespace cpugrad;
 
@@ -25,9 +26,10 @@ public:
 		return arena;
 	}
 
-	void AddWeightGradient(float* weights, float* dWeights, size_t numWeights) override
+	void AddWeightGradient(float* weights, float* dWeights, size_t numWeights, float learningRateScale = 1.0f) override
 	{
 		(void)weights;
+		(void)learningRateScale;
 
 		gradients.emplace_back(dWeights, numWeights);
 	}
@@ -181,9 +183,97 @@ static bool Test()
 	return passed;
 }
 
+// The impulse response against its definition: the input, plus each weight times the input that many samples (from 1) earlier
+static bool TestImpulseResponse(size_t numTaps)
+{
+	ImpulseResponseBackpropT<float> layer(numTaps, 1.0f);
+	TestContext context;
+
+	layer.SetTrainingContext(&context);
+
+	std::mt19937 rand(123);
+	std::normal_distribution<float> dist;
+
+	const size_t numWeights = numTaps - 1;
+	const size_t numSamplesIn = NumSamplesOut + numWeights;
+
+	std::vector<float> weights(numWeights);
+	std::generate(weights.begin(), weights.end(), [&] { return 0.1f * dist(rand); });
+
+	auto setIt = weights.begin();
+	layer.SetWeights(setIt);
+
+	std::vector<float> readBack(numWeights);
+
+	auto getIt = readBack.begin();
+	layer.GetWeights(getIt);
+
+	ChannelBufferDynamic<float, 1> input;
+	ChannelBufferDynamic<float, 1> dInput;
+	ChannelBufferDynamic<float, 1> output;
+	ChannelBufferDynamic<float, 1> dOutput;
+
+	context.GetBufferArena().GetBuffer(input, numSamplesIn);
+	context.GetBufferArena().GetBuffer(dInput, numSamplesIn);
+	context.GetBufferArena().GetBuffer(output, NumSamplesOut);
+	context.GetBufferArena().GetBuffer(dOutput, NumSamplesOut);
+
+	std::generate(input.GetData(), input.GetData() + numSamplesIn, [&] { return dist(rand); });
+	std::generate(dOutput.GetData(), dOutput.GetData() + NumSamplesOut, [&] { return dist(rand); });
+
+	// The layer adds to these
+	std::fill(output.GetData(), output.GetData() + NumSamplesOut, 0.5f);
+	std::fill(dInput.GetData(), dInput.GetData() + numSamplesIn, 0.25f);
+
+	layer.Forward(input, output);
+	layer.Backward(input, dOutput, dInput);
+
+	std::vector<double> expectedOutput(NumSamplesOut, 0.5);
+	std::vector<double> expectedDInput(numSamplesIn, 0.25);
+	std::vector<double> expectedDWeights(numWeights, 0.0);
+
+	for (size_t t = 0; t < NumSamplesOut; t++)
+	{
+		const size_t newest = t + numWeights;
+
+		for (size_t delay = 0; delay < numTaps; delay++)
+		{
+			const double tap = (delay == 0) ? 1.0 : weights[delay - 1];
+
+			expectedOutput[t] += tap * input(0, newest - delay);
+			expectedDInput[newest - delay] += tap * dOutput(0, t);
+
+			if (delay > 0)
+				expectedDWeights[delay - 1] += (double)dOutput(0, t) * input(0, newest - delay);
+		}
+	}
+
+	// The gradients are in the convolution's order, oldest sample first
+	std::vector<float> dWeights = context.GetGradients();
+	std::reverse(dWeights.begin(), dWeights.end());
+
+	auto relativeError = [](const float* values, const std::vector<double>& expected)
+	{
+		return RelativeError(std::vector<float>(values, values + expected.size()), std::vector<float>(expected.begin(), expected.end()));
+	};
+
+	const double outputError = relativeError(output.GetData(), expectedOutput);
+	const double dWeightsError = relativeError(dWeights.data(), expectedDWeights);
+	const double dInputError = relativeError(dInput.GetData(), expectedDInput);
+
+	const bool ok = (std::max({ outputError, dWeightsError, dInputError }) < 1e-5) && (readBack == weights);
+
+	printf("Impulse response, %4zu taps: output %.1e, weight gradients %.1e, input gradients %.1e%s\n", numTaps, outputError, dWeightsError, dInputError, ok ? "" : "  FAILED");
+
+	return ok;
+}
+
 int main()
 {
 	bool passed = true;
+
+	for (size_t numTaps : { 2, 3, 256, 1000, 1024 })
+		passed &= TestImpulseResponse(numTaps);
 
 	passed &= Test<1, 1, 16>();
 	passed &= Test<1, 1, 64>();
