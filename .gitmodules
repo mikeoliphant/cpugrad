@@ -1,6 +1,3 @@
 [submodule "deps/NeuralAudio"]
 	path = deps/NeuralAudio
 	url = https://github.com/mikeoliphant/NeuralAudio
-[submodule "deps/AudioDsp"]
-	path = deps/AudioDsp
-	url = https://github.com/mikeoliphant/AudioDsp
