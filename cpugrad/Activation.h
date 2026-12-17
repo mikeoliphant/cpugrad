@@ -75,27 +75,6 @@ namespace cpugrad
 					/ (E + (E + x2) * std::abs(x + F * x * ax));
 			}
 
-			// Since x + F x|x| = x (1 + F|x|) has the sign of x, |x + F x|x|| = |x| + F x^2, giving
-			//   N' = A + 2A|x| + 3B x^2 + 4C x^2 |x|
-			//   D  = E + (E + x^2)(|x| + F x^2)
-			//   D' = 2x(|x| + F x^2) + (E + x^2)(sign(x) + 2F x)
-			// The sign(x) jump in D' at 0 is multiplied by N(0) = 0, so f' is continuous (f'(0) = A / E).
-			static inline T Derivative(const T x)
-			{
-				const T ax = std::abs(x);
-				const T x2 = x * x;
-				const T sx = (x > T(0)) ? T(1) : ((x < T(0)) ? T(-1) : T(0));
-
-				const T n = x * (A + A * ax + (B + C * ax) * x2);
-				const T dn = A + T(2) * A * ax + T(3) * B * x2 + T(4) * C * x2 * ax;
-
-				const T g = ax + F * x2;
-				const T d = E + (E + x2) * g;
-				const T dd = T(2) * x * g + (E + x2) * (sx + T(2) * F * x);
-
-				return (dn * d - n * dd) / (d * d);
-			}
-
 			void Forward(const ChannelRowSpan<T, Channels>& input, const ChannelRowSpan<T, Channels>& output) override
 			{
 				assert(input.GetNumCols() == output.GetNumCols());
@@ -111,12 +90,31 @@ namespace cpugrad
 				assert(input.GetNumCols() == dOutput.GetNumCols());
 				assert(input.GetNumCols() == dInput.GetNumCols());
 
-				auto inputMap = input.GetEigenMapConst();
-				auto dOutputMap = dOutput.GetEigenMapConst();
-				auto dInputMap = dInput.GetEigenMap();
+				// Since x + F x|x| = x (1 + F|x|) has the sign of x, |x + F x|x|| = |x| + F x^2, giving
+				//   N' = A + 2A|x| + 3B x^2 + 4C x^2 |x|
+				//   D  = E + (E + x^2) G, with G = |x| + F x^2
+				//   D' = 2x G + (E + x^2)(sign(x) + 2F x)
+				// N = x P, so N D' = P (x D'), and x D' doesn't need the sign: x sign(x) = |x|.
+				// The sign(x) jump in D' at 0 is multiplied by N(0) = 0, so f' is continuous (f'(0) = A / E).
+				//
+				// These are Eigen expressions because Eigen vectorizes them itself. The compilers don't vectorize a scalar
+				// function here (a loop, or binaryExpr) when dOutput and dInput are the same buffer, which is about 8x slower.
+				auto x = input.GetEigenMapConst().array();
+				auto dOutputArray = dOutput.GetEigenMapConst().array();
+				auto dInputArray = dInput.GetEigenMap().array();
+
+				auto ax = x.abs();
+				auto x2 = x * x;
+
+				auto p = A + A * ax + (B + C * ax) * x2;
+				auto dn = A + T(2) * A * ax + T(3) * B * x2 + T(4) * C * x2 * ax;
+
+				auto g = ax + F * x2;
+				auto d = E + (E + x2) * g;
+				auto xdd = T(2) * x2 * g + (E + x2) * (ax + T(2) * F * x2);
 
 				// Coefficient-wise, so safe when dOutput and dInput alias
-				dInputMap = inputMap.binaryExpr(dOutputMap, [](T x, T dy) { return dy * Derivative(x); });
+				dInputArray = dOutputArray * (dn * d - p * xdd) / (d * d);
 			}
 
 		private:
