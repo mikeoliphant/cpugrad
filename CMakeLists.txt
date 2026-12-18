@@ -45,7 +45,7 @@ if (CPUGRAD_GPU)
 
 	set(GPUGRAD_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/gpugrad/shaders)
 	set(GPUGRAD_SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/gpugrad-spirv)
-	set(GPUGRAD_SHADERS activation conv_forward conv_input_grad conv_weight_grad elementwise gather_windows mse_loss reduce_partials)
+	set(GPUGRAD_SHADERS activation conv_forward conv_input_grad conv_weight_grad elementwise fft_forward fft_inverse gather_windows mse_loss mrstft_frame mrstft_overlap_add reduce_partials)
 
 	file(MAKE_DIRECTORY ${GPUGRAD_SPIRV_DIR})
 
@@ -58,7 +58,7 @@ if (CPUGRAD_GPU)
 		add_custom_command(
 			OUTPUT ${output}
 			COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.2 -O -mfmt=num -I ${GPUGRAD_SHADER_DIR} -o ${output} ${source}
-			DEPENDS ${source} ${GPUGRAD_SHADER_DIR}/common.glsl
+			DEPENDS ${source} ${GPUGRAD_SHADER_DIR}/common.glsl ${GPUGRAD_SHADER_DIR}/fft.glsl
 			COMMENT "Compiling ${shader}.comp")
 
 		list(APPEND GPUGRAD_SPIRV ${output})
@@ -80,6 +80,7 @@ if (CPUGRAD_GPU)
 		gpugrad/GpuDense.h
 		gpugrad/GpuActivation.h
 		gpugrad/GpuBackend.h
+		gpugrad/GpuMrStft.h
 		gpugrad/GpuMiniBatchTrainer.h)
 
 	# Header-only, like cpugrad

@@ -5,7 +5,12 @@
 #define GROUP_SIZE 64
 #define MAX_SUBGROUPS 8			// GROUP_SIZE / the smallest supported subgroup size (8)
 
-layout(local_size_x = GROUP_SIZE) in;
+// A kernel can define LOCAL_SIZE before including this, for a workgroup size other than GROUP_SIZE
+#ifndef LOCAL_SIZE
+#define LOCAL_SIZE GROUP_SIZE
+#endif
+
+layout(local_size_x = LOCAL_SIZE) in;
 
 layout(std430, binding = 0) buffer Arena
 {

@@ -78,8 +78,9 @@ namespace cpugrad
 
 			virtual void SetLoss(const LossSpec& spec) = 0;
 
-			// The training data, before the first TrainMiniBatch(): the batches' offsets are into these numSamples samples
-			virtual void SetTrainingData(const T* input, const T* target, size_t numSamples) = 0;
+			// The training data, before the first TrainMiniBatch(): numSamples samples, and every batch that will be
+			// trained (in any order)
+			virtual void SetTrainingData(const T* input, const T* target, size_t numSamples, const std::vector<TrainingDataBatch>& batches) = 0;
 
 			// Forward, loss and backward for the batches, at the optimizer's weights, adding the weight gradients to the
 			// optimizer's. There are at most the trainer's mini-batch size of them, all the same size.
@@ -247,7 +248,7 @@ namespace cpugrad
 				TrainingData trainingData(trainingSamples, trainingSize, receptiveField);
 
 				if (miniBatchTrainer)
-					miniBatchTrainer->SetTrainingData(input, target, trainingSamples);
+					miniBatchTrainer->SetTrainingData(input, target, trainingSamples, trainingData.Batches());
 
 				size_t totBatches = trainingData.Batches().size();
 				size_t numMiniBatches = (size_t)std::ceil((float)totBatches / (float)miniBatchSize);

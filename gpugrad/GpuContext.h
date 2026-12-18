@@ -182,26 +182,50 @@ namespace gpugrad
 			CopyNow(memory, staging, { { 0, 0, parameterSize * sizeof(float) } });
 		}
 
-		// Read-only data for the kernels (the "data" buffer, binding 1), such as training data: replaces any earlier
-		void SetData(const float* values, size_t numFloats)
+		// Read-only data for the kernels (the "data" buffer, binding 1), such as training data: numFloats floats,
+		// replacing any earlier. Its contents come from UploadData(). Throws if the device can't allocate it.
+		void CreateData(size_t numFloats)
 		{
 			if (data.buffer != VK_NULL_HANDLE)
+			{
+				pipelines->SetDataBuffer(memory);
+
 				device.DestroyBuffer(data);
+			}
 
-			const VkDeviceSize bytes = numFloats * sizeof(float);
+			data = device.CreateBuffer(numFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-			data = device.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+			pipelines->SetDataBuffer(data);
+		}
 
-			DeviceBuffer upload = device.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		// count floats into the data buffer at offset (in floats)
+		void UploadData(size_t offset, const float* values, size_t count)
+		{
+			const VkDeviceSize bytes = count * sizeof(float);
+
+			DeviceBuffer upload = device.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
 			std::memcpy(upload.mapped, values, bytes);
 
-			CopyNow(upload, data, { { 0, 0, bytes } });
+			CopyNow(upload, data, { { 0, offset * sizeof(float), bytes } });
 
 			device.DestroyBuffer(upload);
+		}
 
-			pipelines->SetDataBuffer(data);
+		void SetData(const float* values, size_t numFloats)
+		{
+			CreateData(numFloats);
+
+			UploadData(0, values, numFloats);
+		}
+
+		// numWords words to the arena at offset, now (for constants such as tables; between submits)
+		void UploadNow(uint32_t offset, const void* words, size_t numWords)
+		{
+			std::memcpy(HostMemory() + offset, words, numWords * sizeof(uint32_t));
+
+			CopyNow(staging, memory, { { offset * sizeof(float), offset * sizeof(float), numWords * sizeof(uint32_t) } });
 		}
 
 		// Data, window by window: data holds numWindows windows of span.GetNumCols() columns

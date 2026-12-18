@@ -1,9 +1,9 @@
 #pragma once
 
 // cpugrad's MiniBatchTrainerT on the GPU: each step runs every window of the mini-batch at once, on training data kept
-// on the GPU. An MSE loss runs on the GPU too, so a step is one submit; other losses run on the CPU (cpugrad's own, one
-// thread per window) between a forward and a backward submit. The weights and gradients are exchanged with the
-// trainer's optimizer, block for block.
+// on the GPU. MSE and MR-STFT losses (without spectral convergence) run on the GPU too, so a step is one submit; other
+// losses run on the CPU (cpugrad's own, one thread per window) between a forward and a backward submit. The weights
+// and gradients are exchanged with the trainer's optimizer, block for block.
 
 #include <algorithm>
 #include <array>
@@ -14,8 +14,11 @@
 #include <thread>
 #include <vector>
 
+#include <map>
+
 #include "ModelTrainer.h"
 #include "GpuBackend.h"
+#include "GpuMrStft.h"
 
 namespace gpugrad
 {
@@ -32,7 +35,8 @@ namespace gpugrad
 			numWindows(numWindows),
 			windowSamples(windowSamples),
 			context(device, numWindows, 2 * this->model->GetNumWeights(),
-				((modelFloatsPerWindow + OwnFloatsPerWindow(windowSamples)) * numWindows) + MaxWeightGradientFloats(numWindows, windowSamples, this->model->GetNumWeights()))
+				((modelFloatsPerWindow + OwnFloatsPerWindow(windowSamples)) * numWindows) + MaxWeightGradientFloats(numWindows, windowSamples, this->model->GetNumWeights()) +
+				GpuMrStftLoss::ArenaFloats(numWindows, windowSamples - this->model->GetReceptiveField()))
 		{
 			this->model->SetTrainingContext(&context);
 
@@ -45,8 +49,11 @@ namespace gpugrad
 			arena.GetBuffer(dOutput, outputSamples);
 			arena.GetBuffer(dInput, windowSamples);
 
-			windowOffsets.resize(numWindows);
-			windowOffsetsTable = arena.Allocate(numWindows);
+			// Each window's offset in the training data, then the offset of its target spectra in the data buffer
+			windowOffsets.resize(2 * numWindows);
+			windowOffsetsTable = arena.Allocate(2 * numWindows);
+
+			mrStft = std::make_unique<GpuMrStftLoss>(context, outputSamples);
 
 			hostOutput.resize(numWindows * outputSamples);
 			hostDOutput.resize(numWindows * outputSamples);
@@ -70,12 +77,13 @@ namespace gpugrad
 			return "GPU (" + device.GetName() + ")";
 		}
 
-		// Losses keep scratch state, so each window gets its own. A loss of only MSE terms runs on the GPU.
+		// A loss of MSE terms and at most one MR-STFT term that the GPU supports runs on the GPU. For the others,
+		// each window gets its own cpugrad loss (losses keep scratch state).
 		void SetLoss(const cpugrad::LossSpec& spec) override
 		{
 			mseWeight = 0;
-
-			bool onlyMse = true;
+			mrStftWeight = 0;
+			gpuLoss = true;
 
 			for (const cpugrad::LossTerm& term : spec)
 			{
@@ -83,13 +91,20 @@ namespace gpugrad
 					continue;
 
 				if (term.Name == "mse")
+				{
 					mseWeight += term.Weight;
-				else
-					onlyMse = false;
-			}
+				}
+				else if (GpuMrStftLoss::Supports(term) && (mrStftWeight == 0))
+				{
+					mrStftWeight = term.Weight;
 
-			if (!onlyMse)
-				mseWeight = 0;
+					mrStft->SetTerm(term);
+				}
+				else
+				{
+					gpuLoss = false;
+				}
+			}
 
 			losses.clear();
 
@@ -97,17 +112,58 @@ namespace gpugrad
 				losses.push_back(cpugrad::CreateLoss<float>(spec));
 		}
 
-		// Kept on the GPU: input, then target
-		void SetTrainingData(const float* inputData, const float* targetData, size_t numSamples) override
+		// Kept on the GPU: input, then target, then (for an MR-STFT loss on the GPU) each batch's target spectra
+		void SetTrainingData(const float* inputData, const float* targetData, size_t numSamples, const std::vector<cpugrad::TrainingDataBatch>& batches) override
 		{
-			std::vector<float> data(2 * numSamples);
-
-			std::copy_n(inputData, numSamples, data.begin());
-			std::copy_n(targetData, numSamples, data.begin() + numSamples);
-
-			context.SetData(data.data(), data.size());
-
 			dataSamples = numSamples;
+			batchSpectra.clear();
+
+			const size_t spectraFloats = mrStft->GetSpectraFloatsPerWindow();
+
+			if (gpuLoss && (mrStftWeight != 0))
+			{
+				try
+				{
+					context.CreateData((2 * numSamples) + (batches.size() * spectraFloats));
+
+					for (size_t b = 0; b < batches.size(); b++)
+						batchSpectra[batches[b].Offset] = (uint32_t)((2 * numSamples) + (b * spectraFloats));
+				}
+				catch (const std::runtime_error&)
+				{
+					std::printf("Not enough GPU memory for the MR-STFT loss's target spectra (%.2f GB): the loss runs on the CPU\n",
+						(double)(batches.size() * spectraFloats * sizeof(float)) / 1e9);
+
+					batchSpectra.clear();
+				}
+			}
+
+			if (batchSpectra.empty())
+				context.CreateData(2 * numSamples);
+
+			context.UploadData(0, inputData, numSamples);
+			context.UploadData(numSamples, targetData, numSamples);
+
+			if (batchSpectra.empty())
+				return;
+
+			// The spectra, a chunk of batches at a time
+			const size_t receptiveField = windowSamples - outputSamples;
+			const size_t chunkBatches = 64;
+
+			std::vector<float> chunk(chunkBatches * spectraFloats);
+
+			for (size_t first = 0; first < batches.size(); first += chunkBatches)
+			{
+				std::vector<const float*> targets;
+
+				for (size_t b = first; b < std::min(batches.size(), first + chunkBatches); b++)
+					targets.push_back(targetData + batches[b].Offset + receptiveField);
+
+				mrStft->ComputeTargetSpectra(targets, chunk.data());
+
+				context.UploadData((2 * numSamples) + (first * spectraFloats), chunk.data(), targets.size() * spectraFloats);
+			}
 		}
 
 		void TrainMiniBatch(const std::vector<cpugrad::TrainingDataBatch>& batches, const float* inputData, const float* targetData, double lossScale,
@@ -134,13 +190,23 @@ namespace gpugrad
 					throw std::runtime_error("Training batches must all be the same size on the GPU");
 
 				windowOffsets[window] = (uint32_t)batch.Offset;
+
+				if (!batchSpectra.empty())
+				{
+					auto found = batchSpectra.find(batch.Offset);
+
+					if (found == batchSpectra.end())
+						throw std::runtime_error("A training batch that wasn't given to SetTrainingData()");
+
+					windowOffsets[numWindows + window] = found->second;
+				}
 			}
 
 			Mark(Phase::Weights);
 
 			context.Begin();
 
-			context.RecordUpload(windowOffsetsTable, windowOffsets.data(), numWindows);
+			context.RecordUpload(windowOffsetsTable, windowOffsets.data(), windowOffsets.size());
 
 			RecordGatherInput();
 
@@ -150,10 +216,18 @@ namespace gpugrad
 
 			profile.forwardDispatches = context.GetNumDispatches();
 
-			if (mseWeight != 0)
+			// The MR-STFT loss runs on the GPU if its target spectra could be stored there
+			if (gpuLoss && ((mrStftWeight == 0) || !batchSpectra.empty()))
 			{
-				// One submit: loss and backward follow on the GPU
+				// One submit: loss and backward follow on the GPU. The MSE kernel also sets dOutput (to zero, without
+				// an MSE term).
 				RecordMseLoss(batches.size(), lossScale);
+
+				if (mrStftWeight != 0)
+				{
+					mrStft->Record(windowOffsetsTable, windowOffsetsTable + (uint32_t)numWindows, output, dOutput, (uint32_t)(dataSamples + (windowSamples - outputSamples)),
+						batches.size(), lossScale);
+				}
 
 				model->Backward(input, dOutput, dInput);
 
@@ -455,7 +529,11 @@ namespace gpugrad
 		size_t dataSamples = 0;		// of the training data (input, then target) on the GPU
 		std::vector<uint32_t> windowOffsets;	// each window's offset into it, this step
 		uint32_t windowOffsetsTable = 0;	// their copy in the arena
-		double mseWeight = 0;			// non-zero: the loss is MSE, on the GPU
+		bool gpuLoss = false;			// whether the loss's terms can run on the GPU
+		double mseWeight = 0;
+		double mrStftWeight = 0;
+		std::unique_ptr<GpuMrStftLoss> mrStft;
+		std::map<size_t, uint32_t> batchSpectra;	// each batch's target spectra in the data buffer, by its offset
 
 		std::vector<float> hostOutput;
 		std::vector<float> hostDOutput;

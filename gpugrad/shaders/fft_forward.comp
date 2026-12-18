@@ -1,0 +1,60 @@
+#version 460
+
+// Real FFTs of size N, one frame per workgroup, like AudioDsp's RealFFT::Forward(): N samples to N / 2 + 1 complex
+// bins (interleaved re, im), unscaled. Done as a complex FFT of size N / 2 of the samples in pairs, then the standard
+// split into the real transform.
+
+#define LOCAL_SIZE 256
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint N = 2048;
+layout(constant_id = 1) const uint TABLE_N = 2048;	// twiddle table size: at least N
+
+const uint M = N / 2;
+
+layout(push_constant) uniform Push
+{
+	uint inOffset;		// frame f's samples at inOffset + f * inStride
+	uint inStride;
+	uint outOffset;		// its bins at outOffset + f * outStride
+	uint outStride;
+	uint twiddles;
+} p;
+
+uint twiddleTable = p.twiddles;
+
+#include "fft.glsl"
+
+void main()
+{
+	const uint frame = gl_WorkGroupID.x;
+	const uint lane = gl_LocalInvocationIndex;
+
+	const uint inBase = p.inOffset + frame * p.inStride;
+
+	// z[n] = x[2n] + i x[2n + 1]
+	for (uint n = lane; n < M; n += LOCAL_SIZE)
+		fftA[n] = vec2(arena[inBase + 2 * n], arena[inBase + 2 * n + 1]);
+
+	ComplexFft();
+
+	// X[k] = E[k] + W^k O[k], with E = (Z[k] + conj(Z[M - k])) / 2, O = (Z[k] - conj(Z[M - k])) / 2i, W = exp(-2 pi i / N)
+	const uint outBase = p.outOffset + frame * p.outStride;
+
+	for (uint k = lane; k <= M; k += LOCAL_SIZE)
+	{
+		const vec2 zk = fftA[k & (M - 1)];
+		const vec2 zm = fftA[(M - k) & (M - 1)];
+		const vec2 zc = vec2(zm.x, -zm.y);
+
+		const vec2 e = 0.5 * (zk + zc);
+		const vec2 d = 0.5 * (zk - zc);
+		const vec2 o = vec2(d.y, -d.x);
+
+		const vec2 x = e + ComplexMul(Twiddle(k * (TABLE_N / N)), o);
+
+		arena[outBase + 2 * k] = x.x;
+		arena[outBase + 2 * k + 1] = x.y;
+	}
+}

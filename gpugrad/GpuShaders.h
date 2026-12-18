@@ -35,6 +35,14 @@ namespace gpugrad
 #include "conv_weight_grad.spv.inc"
 		};
 
+		inline constexpr uint32_t fft_forward[] = {
+#include "fft_forward.spv.inc"
+		};
+
+		inline constexpr uint32_t fft_inverse[] = {
+#include "fft_inverse.spv.inc"
+		};
+
 		inline constexpr uint32_t gather_windows[] = {
 #include "gather_windows.spv.inc"
 		};
@@ -45,6 +53,14 @@ namespace gpugrad
 
 		inline constexpr uint32_t elementwise[] = {
 #include "elementwise.spv.inc"
+		};
+
+		inline constexpr uint32_t mrstft_frame[] = {
+#include "mrstft_frame.spv.inc"
+		};
+
+		inline constexpr uint32_t mrstft_overlap_add[] = {
+#include "mrstft_overlap_add.spv.inc"
 		};
 
 		inline constexpr uint32_t reduce_partials[] = {
@@ -61,8 +77,12 @@ namespace gpugrad
 		GPUGRAD_SHADER(conv_input_grad)
 		GPUGRAD_SHADER(conv_weight_grad)
 		GPUGRAD_SHADER(elementwise)
+		GPUGRAD_SHADER(fft_forward)
+		GPUGRAD_SHADER(fft_inverse)
 		GPUGRAD_SHADER(gather_windows)
 		GPUGRAD_SHADER(mse_loss)
+		GPUGRAD_SHADER(mrstft_frame)
+		GPUGRAD_SHADER(mrstft_overlap_add)
 		GPUGRAD_SHADER(reduce_partials)
 
 #undef GPUGRAD_SHADER
