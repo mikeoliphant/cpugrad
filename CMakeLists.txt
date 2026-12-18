@@ -45,7 +45,7 @@ if (CPUGRAD_GPU)
 
 	set(GPUGRAD_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/gpugrad/shaders)
 	set(GPUGRAD_SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/gpugrad-spirv)
-	set(GPUGRAD_SHADERS activation conv_forward conv_input_grad conv_weight_grad elementwise reduce_partials)
+	set(GPUGRAD_SHADERS activation conv_forward conv_input_grad conv_weight_grad elementwise gather_windows mse_loss reduce_partials)
 
 	file(MAKE_DIRECTORY ${GPUGRAD_SPIRV_DIR})
 

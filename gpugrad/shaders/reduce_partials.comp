@@ -7,12 +7,6 @@
 
 #include "common.glsl"
 
-// The table, as uints (the same memory as the arena)
-layout(std430, binding = 0) readonly buffer ArenaWords
-{
-	uint arenaWords[];
-};
-
 layout(push_constant) uniform Push
 {
 	uint table;

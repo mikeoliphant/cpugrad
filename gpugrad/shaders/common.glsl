@@ -11,3 +11,15 @@ layout(std430, binding = 0) buffer Arena
 {
 	float arena[];
 };
+
+// The arena's memory as uints, for tables of offsets
+layout(std430, binding = 0) readonly buffer ArenaWords
+{
+	uint arenaWords[];
+};
+
+// Read-only data, such as the training data (GpuTrainingContext::SetData())
+layout(std430, binding = 1) readonly buffer Data
+{
+	float data[];
+};

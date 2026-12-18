@@ -35,6 +35,14 @@ namespace gpugrad
 #include "conv_weight_grad.spv.inc"
 		};
 
+		inline constexpr uint32_t gather_windows[] = {
+#include "gather_windows.spv.inc"
+		};
+
+		inline constexpr uint32_t mse_loss[] = {
+#include "mse_loss.spv.inc"
+		};
+
 		inline constexpr uint32_t elementwise[] = {
 #include "elementwise.spv.inc"
 		};
@@ -53,6 +61,8 @@ namespace gpugrad
 		GPUGRAD_SHADER(conv_input_grad)
 		GPUGRAD_SHADER(conv_weight_grad)
 		GPUGRAD_SHADER(elementwise)
+		GPUGRAD_SHADER(gather_windows)
+		GPUGRAD_SHADER(mse_loss)
 		GPUGRAD_SHADER(reduce_partials)
 
 #undef GPUGRAD_SHADER

@@ -89,6 +89,9 @@ namespace gpugrad
 
 			device.DestroyBuffer(staging);
 			device.DestroyBuffer(memory);
+
+			if (data.buffer != VK_NULL_HANDLE)
+				device.DestroyBuffer(data);
 		}
 
 		GpuTrainingContext(const GpuTrainingContext&) = delete;
@@ -177,6 +180,28 @@ namespace gpugrad
 		void DownloadParameters()
 		{
 			CopyNow(memory, staging, { { 0, 0, parameterSize * sizeof(float) } });
+		}
+
+		// Read-only data for the kernels (the "data" buffer, binding 1), such as training data: replaces any earlier
+		void SetData(const float* values, size_t numFloats)
+		{
+			if (data.buffer != VK_NULL_HANDLE)
+				device.DestroyBuffer(data);
+
+			const VkDeviceSize bytes = numFloats * sizeof(float);
+
+			data = device.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+			DeviceBuffer upload = device.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+				VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+
+			std::memcpy(upload.mapped, values, bytes);
+
+			CopyNow(upload, data, { { 0, 0, bytes } });
+
+			device.DestroyBuffer(upload);
+
+			pipelines->SetDataBuffer(data);
 		}
 
 		// Data, window by window: data holds numWindows windows of span.GetNumCols() columns
@@ -277,6 +302,36 @@ namespace gpugrad
 
 				profiledDispatches.push_back(shader);
 			}
+		}
+
+		// Records copying numWords words to the arena at offset (through the host copy), for the kernels after it
+		void RecordUpload(uint32_t offset, const void* words, size_t numWords)
+		{
+			std::memcpy(HostMemory() + offset, words, numWords * sizeof(uint32_t));
+
+			VkBufferCopy region{ offset * sizeof(float), offset * sizeof(float), numWords * sizeof(uint32_t) };
+
+			vkCmdCopyBuffer(commandBuffer, staging.buffer, memory.buffer, 1, &region);
+
+			Barrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+		}
+
+		// Records adding up the pending weight gradients and copying the parameters to their host copy: like
+		// DownloadParameters() after Submit(), without a submit of its own
+		void RecordDownloadParameters()
+		{
+			if (!pendingReduces.empty())
+				RecordGradientReduce();
+
+			VkBufferCopy region{ 0, 0, parameterSize * sizeof(float) };
+
+			vkCmdCopyBuffer(commandBuffer, memory.buffer, staging.buffer, 1, &region);
+
+			VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+
+			vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 		}
 
 		// Runs what was recorded and waits. Returns the GPU time in microseconds.
@@ -447,6 +502,7 @@ namespace gpugrad
 
 		DeviceBuffer memory;
 		DeviceBuffer staging;	// host copy of memory, for parameters and transfers
+		DeviceBuffer data;		// see SetData()
 
 		std::unique_ptr<GpuPipelines> pipelines;
 

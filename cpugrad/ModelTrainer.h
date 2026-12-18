@@ -78,6 +78,9 @@ namespace cpugrad
 
 			virtual void SetLoss(const LossSpec& spec) = 0;
 
+			// The training data, before the first TrainMiniBatch(): the batches' offsets are into these numSamples samples
+			virtual void SetTrainingData(const T* input, const T* target, size_t numSamples) = 0;
+
 			// Forward, loss and backward for the batches, at the optimizer's weights, adding the weight gradients to the
 			// optimizer's. There are at most the trainer's mini-batch size of them, all the same size.
 			virtual void TrainMiniBatch(const std::vector<TrainingDataBatch>& batches, const T* input, const T* target, double lossScale, AdamOptimizerT<T>& optimizer) = 0;
@@ -242,6 +245,9 @@ namespace cpugrad
 				size_t receptiveField = modelBackprop->GetReceptiveField();
 
 				TrainingData trainingData(trainingSamples, trainingSize, receptiveField);
+
+				if (miniBatchTrainer)
+					miniBatchTrainer->SetTrainingData(input, target, trainingSamples);
 
 				size_t totBatches = trainingData.Batches().size();
 				size_t numMiniBatches = (size_t)std::ceil((float)totBatches / (float)miniBatchSize);

@@ -1,0 +1,25 @@
+#version 460
+
+// Each window's input from the data buffer: dst[window][t] = data[offsets[window] + t], one channel. The windows' data
+// offsets are a table of uints in the arena.
+
+#include "common.glsl"
+
+layout(push_constant) uniform Push
+{
+	uint offsets;
+	uint dstOffset;
+	uint dstStride;
+	uint numCols;
+} p;
+
+void main()
+{
+	const uint t = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if (t >= p.numCols)
+		return;
+
+	arena[p.dstOffset + window * p.dstStride + t] = data[arenaWords[p.offsets + window] + t];
+}

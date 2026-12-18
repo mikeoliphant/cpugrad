@@ -1,8 +1,9 @@
 #pragma once
 
-// cpugrad's MiniBatchTrainerT on the GPU: each step runs every window of the mini-batch at once. The loss stays on the
-// CPU (cpugrad's own, one thread per window); the weights and gradients are exchanged with the trainer's optimizer,
-// block for block.
+// cpugrad's MiniBatchTrainerT on the GPU: each step runs every window of the mini-batch at once, on training data kept
+// on the GPU. An MSE loss runs on the GPU too, so a step is one submit; other losses run on the CPU (cpugrad's own, one
+// thread per window) between a forward and a backward submit. The weights and gradients are exchanged with the
+// trainer's optimizer, block for block.
 
 #include <algorithm>
 #include <array>
@@ -44,7 +45,9 @@ namespace gpugrad
 			arena.GetBuffer(dOutput, outputSamples);
 			arena.GetBuffer(dInput, windowSamples);
 
-			hostInput.resize(numWindows * windowSamples);
+			windowOffsets.resize(numWindows);
+			windowOffsetsTable = arena.Allocate(numWindows);
+
 			hostOutput.resize(numWindows * outputSamples);
 			hostDOutput.resize(numWindows * outputSamples);
 
@@ -67,25 +70,59 @@ namespace gpugrad
 			return "GPU (" + device.GetName() + ")";
 		}
 
-		// Losses keep scratch state, so each window gets its own
+		// Losses keep scratch state, so each window gets its own. A loss of only MSE terms runs on the GPU.
 		void SetLoss(const cpugrad::LossSpec& spec) override
 		{
+			mseWeight = 0;
+
+			bool onlyMse = true;
+
+			for (const cpugrad::LossTerm& term : spec)
+			{
+				if (term.Weight == 0)
+					continue;
+
+				if (term.Name == "mse")
+					mseWeight += term.Weight;
+				else
+					onlyMse = false;
+			}
+
+			if (!onlyMse)
+				mseWeight = 0;
+
 			losses.clear();
 
 			for (size_t window = 0; window < numWindows; window++)
 				losses.push_back(cpugrad::CreateLoss<float>(spec));
 		}
 
+		// Kept on the GPU: input, then target
+		void SetTrainingData(const float* inputData, const float* targetData, size_t numSamples) override
+		{
+			std::vector<float> data(2 * numSamples);
+
+			std::copy_n(inputData, numSamples, data.begin());
+			std::copy_n(targetData, numSamples, data.begin() + numSamples);
+
+			context.SetData(data.data(), data.size());
+
+			dataSamples = numSamples;
+		}
+
 		void TrainMiniBatch(const std::vector<cpugrad::TrainingDataBatch>& batches, const float* inputData, const float* targetData, double lossScale,
 			cpugrad::AdamOptimizerT<float>& optimizer) override
 		{
+			(void)inputData;	// the GPU's copy is used
+
+			if (dataSamples == 0)
+				throw std::runtime_error("GPU training needs SetTrainingData() first");
+
 			StartStep();
 
 			CheckGradientBlocks(optimizer);
 
 			CopyWeightsFrom(optimizer);
-
-			Mark(Phase::Weights);
 
 			// A short mini-batch (the epoch's last) fills the remaining windows with its last batch, and zeroes their
 			// output gradient, so they add nothing
@@ -96,16 +133,16 @@ namespace gpugrad
 				if (batch.Size != windowSamples)
 					throw std::runtime_error("Training batches must all be the same size on the GPU");
 
-				std::copy_n(inputData + batch.Offset, windowSamples, hostInput.data() + window * windowSamples);
+				windowOffsets[window] = (uint32_t)batch.Offset;
 			}
 
-			Mark(Phase::GatherInput);
-
-			context.Upload(input, hostInput.data());
-
-			Mark(Phase::UploadInput);
+			Mark(Phase::Weights);
 
 			context.Begin();
+
+			context.RecordUpload(windowOffsetsTable, windowOffsets.data(), numWindows);
+
+			RecordGatherInput();
 
 			output.SetZero();
 
@@ -113,39 +150,59 @@ namespace gpugrad
 
 			profile.forwardDispatches = context.GetNumDispatches();
 
-			Mark(Phase::RecordForward);
+			if (mseWeight != 0)
+			{
+				// One submit: loss and backward follow on the GPU
+				RecordMseLoss(batches.size(), lossScale);
 
-			profile.gpuForward += context.Submit();
+				model->Backward(input, dOutput, dInput);
 
-			Mark(Phase::SubmitForward);
+				context.RecordDownloadParameters();
 
-			context.Download(output, hostOutput.data());
+				profile.backwardDispatches = context.GetNumDispatches() - profile.forwardDispatches;
 
-			Mark(Phase::DownloadOutput);
+				Mark(Phase::Record);
 
-			ComputeLosses(batches, targetData, lossScale);
+				profile.gpuFirst += context.Submit();
 
-			Mark(Phase::Loss);
+				Mark(Phase::Submit);
+			}
+			else
+			{
+				Mark(Phase::Record);
 
-			context.Upload(dOutput, hostDOutput.data());
+				profile.gpuFirst += context.Submit();
 
-			Mark(Phase::UploadDOutput);
+				Mark(Phase::Submit);
 
-			context.Begin();
+				context.Download(output, hostOutput.data());
 
-			model->Backward(input, dOutput, dInput);
+				Mark(Phase::DownloadOutput);
 
-			profile.backwardDispatches = context.GetNumDispatches();
+				ComputeLosses(batches, targetData, lossScale);
 
-			Mark(Phase::RecordBackward);
+				Mark(Phase::Loss);
 
-			profile.gpuBackward += context.Submit();
+				context.Upload(dOutput, hostDOutput.data());
 
-			Mark(Phase::SubmitBackward);
+				Mark(Phase::UploadDOutput);
 
-			context.DownloadParameters();
+				context.Begin();
 
-			Mark(Phase::DownloadParameters);
+				model->Backward(input, dOutput, dInput);
+
+				profile.backwardDispatches = context.GetNumDispatches();
+
+				Mark(Phase::RecordBackward);
+
+				profile.gpuSecond += context.Submit();
+
+				Mark(Phase::SubmitBackward);
+
+				context.DownloadParameters();
+
+				Mark(Phase::DownloadParameters);
+			}
 
 			AddGradientsTo(optimizer);
 
@@ -162,10 +219,8 @@ namespace gpugrad
 		enum class Phase
 		{
 			Weights,
-			GatherInput,
-			UploadInput,
-			RecordForward,
-			SubmitForward,
+			Record,
+			Submit,
 			DownloadOutput,
 			Loss,
 			UploadDOutput,
@@ -184,8 +239,8 @@ namespace gpugrad
 			int level = 0;
 			size_t steps = 0;
 			std::array<double, NumPhases> microseconds{};
-			double gpuForward = 0;
-			double gpuBackward = 0;
+			double gpuFirst = 0;	// the step's first submit (all of it, with the loss on the GPU)
+			double gpuSecond = 0;
 			size_t forwardDispatches = 0;
 			size_t backwardDispatches = 0;
 			std::vector<double> betweenSteps;	// from the end of one step to the start of the next (the optimizer, the epoch loop)
@@ -229,8 +284,8 @@ namespace gpugrad
 			if (profile.steps == WarmupSteps)
 			{
 				profile.microseconds.fill(0);
-				profile.gpuForward = 0;
-				profile.gpuBackward = 0;
+				profile.gpuFirst = 0;
+				profile.gpuSecond = 0;
 
 				context.ResetKernelTimes();
 			}
@@ -241,8 +296,8 @@ namespace gpugrad
 			if (profile.steps <= WarmupSteps)
 				return;
 
-			static const char* names[NumPhases] = { "Weights to host copy", "Gather input", "Upload input", "Record forward", "Submit forward (wait)",
-				"Download output", "Loss (CPU)", "Upload dOutput", "Record backward", "Submit backward (wait)", "Download parameters", "Add gradients" };
+			static const char* names[NumPhases] = { "Weights to host copy", "Record", "Submit (wait)", "Download output", "Loss (CPU)", "Upload dOutput",
+				"Record backward", "Submit backward (wait)", "Download parameters", "Add gradients" };
 
 			const double steps = (double)(profile.steps - WarmupSteps);
 
@@ -255,10 +310,11 @@ namespace gpugrad
 				profile.backwardDispatches);
 
 			for (size_t phase = 0; phase < NumPhases; phase++)
-				std::printf("  %-24s %9.0f us  %5.1f%%\n", names[phase], profile.microseconds[phase] / steps, 100.0 * profile.microseconds[phase] / total);
+				if (profile.microseconds[phase] > 0)
+					std::printf("  %-24s %9.0f us  %5.1f%%\n", names[phase], profile.microseconds[phase] / steps, 100.0 * profile.microseconds[phase] / total);
 
 			std::printf("  %-24s %9.0f us\n", "Step total", total / steps);
-			std::printf("  %-24s %9.0f us (forward), %.0f us (backward)\n", "GPU time", profile.gpuForward / steps, profile.gpuBackward / steps);
+			std::printf("  %-24s %9.0f us (first submit), %.0f us (second)\n", "GPU time", profile.gpuFirst / steps, profile.gpuSecond / steps);
 
 			if (!profile.betweenSteps.empty())
 			{
@@ -278,6 +334,32 @@ namespace gpugrad
 			}
 
 			std::fflush(stdout);
+		}
+
+		// The model's input: each window's from the training data
+		void RecordGatherInput()
+		{
+			struct
+			{
+				uint32_t offsets, dstOffset, dstStride, numCols;
+			} push = { windowOffsetsTable, input.GetOffset(), input.GetWindowStride(), (uint32_t)windowSamples };
+
+			context.Dispatch("gather_windows", {}, push, NumGroups(windowSamples), (uint32_t)numWindows);
+		}
+
+		// dOutput from the output and the target: cpugrad's MSELossT, for numActive windows (zero for the rest)
+		void RecordMseLoss(size_t numActive, double lossScale)
+		{
+			const size_t receptiveField = windowSamples - outputSamples;
+
+			struct
+			{
+				uint32_t offsets, outOffset, outStride, dOutOffset, dOutStride, numCols, targetShift, numActive;
+				float scale;
+			} push = { windowOffsetsTable, output.GetOffset(), output.GetWindowStride(), dOutput.GetOffset(), dOutput.GetWindowStride(), (uint32_t)outputSamples,
+				(uint32_t)(dataSamples + receptiveField), (uint32_t)numActive, (float)(2.0 * lossScale * mseWeight / (double)outputSamples) };
+
+			context.Dispatch("mse_loss", {}, push, NumGroups(outputSamples), (uint32_t)numWindows);
 		}
 
 		// The trainer's own buffers: input and dInput (windowSamples each), output and dOutput (fewer)
@@ -370,7 +452,11 @@ namespace gpugrad
 		GpuSpan<1> dOutput;
 		GpuSpan<1> dInput;
 
-		std::vector<float> hostInput;
+		size_t dataSamples = 0;		// of the training data (input, then target) on the GPU
+		std::vector<uint32_t> windowOffsets;	// each window's offset into it, this step
+		uint32_t windowOffsetsTable = 0;	// their copy in the arena
+		double mseWeight = 0;			// non-zero: the loss is MSE, on the GPU
+
 		std::vector<float> hostOutput;
 		std::vector<float> hostDOutput;
 
