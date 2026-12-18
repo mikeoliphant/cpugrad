@@ -32,6 +32,9 @@ struct StftWindowConfig
     size_t WindowSize;
 };
 
+// The resolutions MultiResolutionStftLossT uses by default (the "mrstft" loss)
+inline const std::vector<StftWindowConfig> MrStftDefaultResolutions = { { 2048, 240, 1200 }, { 1024, 120, 600 }, { 512, 50, 240 } };
+
 // STFT framing (Hann window, overlap-add) for one resolution. Frames read from, and write their gradient into, an
 // already reflect-padded signal (padded by GetPadSize() = FftSize / 2 on each side). Buffers are passed in by the caller:
 // the FFT input/output are GetFftSize() samples and the spectrum GetFreqBins() bins, in AudioDsp::AlignedVectors.
@@ -181,7 +184,7 @@ private:
     double floorDb = MrStftNoFloorDb;    // off by default, like auraloss
 
 public:
-    MultiResolutionStftLossT(std::vector<StftWindowConfig> configs = { { 2048, 240, 1200 }, { 1024, 120, 600 }, {512, 50, 240} }) :
+    MultiResolutionStftLossT(std::vector<StftWindowConfig> configs = MrStftDefaultResolutions) :
         configurations(configs)
     {
         this->name = "MR-STFT";

@@ -1,0 +1,89 @@
+#version 460
+
+// Adds mrstft_frame.comp's frame gradients, for every resolution, to each window's output gradient: one thread per
+// output sample, gathering from every frame that covers it, at its own position and at any reflection of it in the
+// padding (so no two threads write the same place).
+
+#include "common.glsl"
+
+#define NUM_RESOLUTIONS 3
+
+layout(constant_id = 0) const uint N0 = 2048;
+layout(constant_id = 1) const uint WIN0 = 1200;
+layout(constant_id = 2) const uint HOP0 = 240;
+layout(constant_id = 3) const uint N1 = 1024;
+layout(constant_id = 4) const uint WIN1 = 600;
+layout(constant_id = 5) const uint HOP1 = 120;
+layout(constant_id = 6) const uint N2 = 512;
+layout(constant_id = 7) const uint WIN2 = 240;
+layout(constant_id = 8) const uint HOP2 = 50;
+
+layout(push_constant) uniform Push
+{
+	uint dOutOffset;
+	uint dOutStride;
+	uint numSamples;
+	uint numActive;
+	uint frames0;		// each resolution's frame gradients, and their number per window
+	uint numFrames0;
+	uint frames1;
+	uint numFrames1;
+	uint frames2;
+	uint numFrames2;
+} p;
+
+// The frame gradients of one resolution at padded position q (from the start of that resolution's padded signal)
+float AtPosition(int q, uint n, uint win, uint hop, uint frames, uint numFrames, uint window)
+{
+	const int u = q - int((n - win) / 2);	// from the first frame's window start
+
+	if (u < 0)
+		return 0.0;
+
+	const int lastFrame = min(u / int(hop), int(numFrames) - 1);
+	const int firstFrame = max(0, (u - int(win) + int(hop)) / int(hop));
+
+	float total = 0.0;
+
+	for (int f = firstFrame; f <= lastFrame; f++)
+		total += arena[frames + (window * numFrames + uint(f)) * win + uint(u - f * int(hop))];
+
+	return total;
+}
+
+// One resolution's gradient for sample s: its own padded position, and its reflections in the left and right padding
+float Resolution(uint s, uint n, uint win, uint hop, uint frames, uint numFrames, uint window)
+{
+	const int pad = int(n / 2);
+	const int si = int(s);
+	const int length = int(p.numSamples);
+
+	float total = AtPosition(si + pad, n, win, hop, frames, numFrames, window);
+
+	if ((si >= 1) && (si <= pad))
+		total += AtPosition(pad - si, n, win, hop, frames, numFrames, window);
+
+	if ((si <= length - 2) && (si > length - 2 - pad))
+		total += AtPosition(2 * length - 2 - si + pad, n, win, hop, frames, numFrames, window);
+
+	return total;
+}
+
+void main()
+{
+	const uint s = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if ((s >= p.numSamples) || (window >= p.numActive))
+		return;
+
+	const uint dOut = p.dOutOffset + window * p.dOutStride + s;
+
+	float total = arena[dOut];
+
+	total += Resolution(s, N0, WIN0, HOP0, p.frames0, p.numFrames0, window);
+	total += Resolution(s, N1, WIN1, HOP1, p.frames1, p.numFrames1, window);
+	total += Resolution(s, N2, WIN2, HOP2, p.frames2, p.numFrames2, window);
+
+	arena[dOut] = total;
+}

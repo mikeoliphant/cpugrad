@@ -1,0 +1,107 @@
+#version 460
+
+// Conv1D weight gradients (Dense is the K = 1 case), for one tap (gl_WorkGroupID.z = k) over one chunk of one window:
+// sum over t of dOutput[t] (x) input[t + k * D], and for tap 0 the bias gradient, sum over t of dOutput[t].
+//
+// Each thread keeps its sums in registers, then the group adds them up (subgroup adds, then the subgroups in order)
+// into one partial sum per chunk, laid out like the gradients. reduce_partials.comp adds the partials to the gradients.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint IN = 1;
+layout(constant_id = 1) const uint OUT = 1;
+layout(constant_id = 2) const uint K = 1;
+layout(constant_id = 3) const uint D = 1;
+layout(constant_id = 4) const bool HAS_BIAS = false;
+layout(constant_id = 5) const uint SAMPLES_PER_THREAD = 16;
+
+layout(push_constant) uniform Push
+{
+	uint inOffset;
+	uint inStride;
+	uint dOutOffset;
+	uint dOutStride;
+	uint numCols;		// output columns
+	uint partials;		// [window][chunk][gradient]
+	uint numChunks;
+} p;
+
+const uint CHUNK_SIZE = GROUP_SIZE * SAMPLES_PER_THREAD;
+const uint TAP_WEIGHTS = OUT * IN;
+const uint NUM_GRADS = K * TAP_WEIGHTS + (HAS_BIAS ? OUT : 0);
+const uint NUM_SUMS = TAP_WEIGHTS + OUT;	// one tap's weights, then the bias
+
+shared float subgroupSums[MAX_SUBGROUPS * NUM_SUMS];
+
+void main()
+{
+	const uint chunk = gl_WorkGroupID.x;
+	const uint window = gl_WorkGroupID.y;
+	const uint k = gl_WorkGroupID.z;
+	const uint lane = gl_LocalInvocationIndex;
+
+	const bool doBias = HAS_BIAS && (k == 0);
+
+	float sums[NUM_SUMS];
+
+	for (uint j = 0; j < NUM_SUMS; j++)
+		sums[j] = 0.0;
+
+	const uint inBase = p.inOffset + window * p.inStride;
+	const uint dOutBase = p.dOutOffset + window * p.dOutStride;
+
+	for (uint s = 0; s < SAMPLES_PER_THREAD; s++)
+	{
+		const uint t = chunk * CHUNK_SIZE + s * GROUP_SIZE + lane;
+
+		if (t >= p.numCols)
+			break;
+
+		float dOut[OUT];
+		float x[IN];
+
+		for (uint o = 0; o < OUT; o++)
+			dOut[o] = arena[dOutBase + t * OUT + o];
+
+		for (uint i = 0; i < IN; i++)
+			x[i] = arena[inBase + (t + k * D) * IN + i];
+
+		for (uint o = 0; o < OUT; o++)
+		{
+			for (uint i = 0; i < IN; i++)
+				sums[i * OUT + o] += dOut[o] * x[i];
+
+			if (doBias)
+				sums[TAP_WEIGHTS + o] += dOut[o];
+		}
+	}
+
+	for (uint j = 0; j < NUM_SUMS; j++)
+	{
+		const float total = subgroupAdd(sums[j]);
+
+		if (subgroupElect())
+			subgroupSums[gl_SubgroupID * NUM_SUMS + j] = total;
+	}
+
+	barrier();
+
+	const uint partialBase = p.partials + (window * p.numChunks + chunk) * NUM_GRADS;
+	const uint numSums = doBias ? NUM_SUMS : TAP_WEIGHTS;
+
+	for (uint j = lane; j < numSums; j += GROUP_SIZE)
+	{
+		float total = 0.0;
+
+		for (uint sg = 0; sg < gl_NumSubgroups; sg++)
+			total += subgroupSums[sg * NUM_SUMS + j];
+
+		// The bias gradient goes after all the taps' weights
+		const uint destination = (j < TAP_WEIGHTS) ? (k * TAP_WEIGHTS + j) : (K * TAP_WEIGHTS + (j - TAP_WEIGHTS));
+
+		arena[partialBase + destination] = total;
+	}
+}

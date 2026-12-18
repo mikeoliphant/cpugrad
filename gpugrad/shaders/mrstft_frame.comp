@@ -1,0 +1,172 @@
+#version 460
+
+// One resolution of cpugrad's MultiResolutionStftLossT (log-magnitude part, the floor included; no spectral
+// convergence), one frame of one window per workgroup: from the output and the target to the frame's gradient.
+//
+// The output's spectrum is X = T + FFT(output - target): T, the target's spectrum, comes precomputed (from double
+// FFTs) in the data buffer, so the float FFT here only carries the residual's rounding error, which is small. (Float
+// FFTs of the output and target themselves err in proportion to the frame's energy, which swamps the quiet bins the
+// log-magnitude loss weights most.)
+//
+// Frames are as cpugrad's: the signal is reflect-padded by N / 2, frame f starts at f * HOP, and its Hann window
+// covers WIN samples from (N - WIN) / 2. The gradient's frames, windowed and scaled, go to a scratch buffer
+// ([window][frame][WIN]); mrstft_overlap_add.comp adds them up.
+
+#define LOCAL_SIZE 256
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint N = 2048;
+layout(constant_id = 1) const uint TABLE_N = 2048;
+layout(constant_id = 2) const uint WIN = 1200;
+layout(constant_id = 3) const uint HOP = 240;
+
+const uint M = N / 2;
+const uint PAD = N / 2;
+const uint FRAME_OFFSET = (N - WIN) / 2;
+
+layout(push_constant) uniform Push
+{
+	uint offsets;		// arena table: each window's offset in the training data
+	uint spectra;		// arena table: each window's target spectra, in the data buffer
+	uint spectraShift;	// this resolution's spectra within a window's: [frame][bin] (re, im)
+	uint outOffset;		// the model output
+	uint outStride;
+	uint targetShift;	// the target's offset in the data buffer, from the window's offset
+	uint numSamples;	// output samples per window
+	uint frames;		// the frame gradients (arena)
+	uint numFrames;
+	uint numActive;		// windows from here on pad a short mini-batch, and are skipped
+	uint twiddles;		// FFT twiddle table (arena)
+	uint hann;			// the window (arena), WIN values, cpugrad's
+	float logScale;		// as cpugrad's: logmag weight * (N / 2) / (frames * bins)
+	float floorPower;
+	float scale;		// the loss's scale / the number of resolutions / N (the inverse FFT's scale)
+} p;
+
+uint twiddleTable = p.twiddles;
+
+#include "fft.glsl"
+
+// Padded position (from the start of the padded signal) to sample, by reflection
+uint SampleIndex(uint position)
+{
+	const int n = int(p.numSamples);
+
+	int s = int(position) - int(PAD);
+
+	if (s < 0)
+		s = -s;
+	else if (s >= n)
+		s = 2 * n - 2 - s;
+
+	return uint(s);
+}
+
+float WindowedResidual(uint frameStart, uint outBase, uint targetBase, uint i)
+{
+	if ((i < FRAME_OFFSET) || (i >= (FRAME_OFFSET + WIN)))
+		return 0.0;
+
+	const uint s = SampleIndex(frameStart + i);
+
+	return (arena[outBase + s] - data[targetBase + s]) * arena[p.hann + (i - FRAME_OFFSET)];
+}
+
+void main()
+{
+	const uint frame = gl_WorkGroupID.x;
+	const uint window = gl_WorkGroupID.y;
+	const uint lane = gl_LocalInvocationIndex;
+
+	if (window >= p.numActive)
+		return;
+
+	const uint frameStart = frame * HOP;
+	const uint outBase = p.outOffset + window * p.outStride;
+	const uint targetBase = arenaWords[p.offsets + window] + p.targetShift;
+
+	// The residual frame, samples in pairs (see fft_forward.comp)
+	for (uint n = lane; n < M; n += LOCAL_SIZE)
+		fftA[n] = vec2(WindowedResidual(frameStart, outBase, targetBase, 2 * n), WindowedResidual(frameStart, outBase, targetBase, 2 * n + 1));
+
+	ComplexFft();
+
+	// Its real spectrum D, bins 0 to M, into fftB
+	for (uint k = lane; k <= M; k += LOCAL_SIZE)
+	{
+		const vec2 zk = fftA[k & (M - 1)];
+		const vec2 zm = fftA[(M - k) & (M - 1)];
+		const vec2 zc = vec2(zm.x, -zm.y);
+
+		const vec2 e = 0.5 * (zk + zc);
+		const vec2 d = 0.5 * (zk - zc);
+
+		fftB[k] = e + ComplexMul(Twiddle(k * (TABLE_N / N)), vec2(d.y, -d.x));
+	}
+
+	barrier();
+
+	// Each bin's gradient, as cpugrad's (in place of D)
+	const uint spectraBase = arenaWords[p.spectra + window] + p.spectraShift + frame * (M + 1) * 2;
+	const float eps = 1e-8;
+
+	for (uint k = lane; k <= M; k += LOCAL_SIZE)
+	{
+		const vec2 t = vec2(data[spectraBase + 2 * k], data[spectraBase + 2 * k + 1]);
+		const vec2 x = t + fftB[k];
+
+		const float outputPower = x.x * x.x + x.y * x.y;
+		const float targetPower = t.x * t.x + t.y * t.y;
+
+		const float outputMag = sqrt(max(outputPower, eps));
+		const float targetMag = sqrt(max(targetPower, eps));
+		const float invOutputMag = 1.0 / outputMag;
+
+		const float clampedPower = max(outputPower, eps);
+		const float floorScale = clampedPower / (clampedPower + p.floorPower);
+
+		const float magDiff = outputMag - targetMag;
+		const float sign = (magDiff > 0.0) ? 1.0 : ((magDiff < 0.0) ? -1.0 : 0.0);
+
+		const float dLossDMag = (outputPower >= eps) ? (p.logScale * sign * invOutputMag * floorScale) : 0.0;
+
+		vec2 gradient = (dLossDMag * invOutputMag) * x;
+
+		// The inverse real FFT weights DC and Nyquist half as much as the other bins
+		if ((k == 0) || (k == M))
+			gradient.x *= 2.0;
+
+		fftB[k] = gradient;
+	}
+
+	barrier();
+
+	// Inverse real FFT (see fft_inverse.comp): the bins to fftA, conjugated, then a forward complex FFT
+	for (uint k = lane; k < M; k += LOCAL_SIZE)
+	{
+		const vec2 xk = (k == 0) ? vec2(fftB[0].x, 0.0) : fftB[k];
+		const vec2 xm = (k == 0) ? vec2(fftB[M].x, 0.0) : fftB[M - k];
+		const vec2 xc = vec2(xm.x, -xm.y);
+
+		const vec2 w = Twiddle(k * (TABLE_N / N));
+		const vec2 o = ComplexMul(vec2(w.x, -w.y), xk - xc);
+		const vec2 z = (xk + xc) + vec2(-o.y, o.x);
+
+		fftA[k] = vec2(z.x, -z.y);
+	}
+
+	ComplexFft();
+
+	// The window part of the frame's gradient, windowed and scaled
+	const uint gradientBase = p.frames + (window * p.numFrames + frame) * WIN;
+
+	for (uint j = lane; j < WIN; j += LOCAL_SIZE)
+	{
+		const uint i = FRAME_OFFSET + j;
+		const vec2 z = fftA[i / 2];
+		const float value = ((i & 1) == 0) ? z.x : -z.y;
+
+		arena[gradientBase + j] = value * arena[p.hann + j] * p.scale;
+	}
+}

@@ -1,0 +1,40 @@
+#version 460
+
+// The MSE loss gradient of each window, one channel: dOut[t] = scale * (out[t] - target[t]), as cpugrad's MSELossT
+// (with scale = 2 * its scale factor / the number of samples). The target is in the data buffer, at the window's offset
+// (from the arena's table of uints) plus targetShift. Windows from numActive on, which pad a short mini-batch, get zero.
+
+#include "common.glsl"
+
+layout(push_constant) uniform Push
+{
+	uint offsets;
+	uint outOffset;
+	uint outStride;
+	uint dOutOffset;
+	uint dOutStride;
+	uint numCols;
+	uint targetShift;
+	uint numActive;
+	float scale;
+} p;
+
+void main()
+{
+	const uint t = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if (t >= p.numCols)
+		return;
+
+	float gradient = 0.0;
+
+	if (window < p.numActive)
+	{
+		const float target = data[arenaWords[p.offsets + window] + p.targetShift + t];
+
+		gradient = (arena[p.outOffset + window * p.outStride + t] - target) * p.scale;
+	}
+
+	arena[p.dOutOffset + window * p.dOutStride + t] = gradient;
+}

@@ -1,0 +1,30 @@
+// Shared by the gpugrad kernels. All memory is one storage buffer ("arena"), addressed by float offsets in push
+// constants. A span's element (window, col, channel) is at offset + window * windowStride + col * channels + channel.
+// Kernels that work per sample run one thread per column, with gl_WorkGroupID.y = window.
+
+#define GROUP_SIZE 64
+#define MAX_SUBGROUPS 8			// GROUP_SIZE / the smallest supported subgroup size (8)
+
+// A kernel can define LOCAL_SIZE before including this, for a workgroup size other than GROUP_SIZE
+#ifndef LOCAL_SIZE
+#define LOCAL_SIZE GROUP_SIZE
+#endif
+
+layout(local_size_x = LOCAL_SIZE) in;
+
+layout(std430, binding = 0) buffer Arena
+{
+	float arena[];
+};
+
+// The arena's memory as uints, for tables of offsets
+layout(std430, binding = 0) readonly buffer ArenaWords
+{
+	uint arenaWords[];
+};
+
+// Read-only data, such as the training data (GpuTrainingContext::SetData())
+layout(std430, binding = 1) readonly buffer Data
+{
+	float data[];
+};
