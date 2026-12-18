@@ -1,0 +1,145 @@
+#pragma once
+
+// Recording the convolution kernels, shared by GpuConv1DT and GpuDenseT (a Dense is a convolution with one tap).
+// Weights are cpugrad's: each tap's Out x In matrix, column-major ([k][in][out]), then the bias [out]. Gradients have
+// the same layout, and are registered with the training context as the same blocks as cpugrad's modules.
+
+#include "GpuOps.h"
+
+namespace gpugrad
+{
+	// Samples each thread sums in the weight-gradient kernel: SAMPLES_PER_THREAD in conv_weight_grad.comp
+	constexpr uint32_t WeightGradSamplesPerThread = 16;
+
+	// The most memory the weight gradients' partial sums can need (see GpuTrainingContext::AddGradientPartials()), for
+	// numWeights weights over windows of at most maxCols columns
+	inline size_t MaxWeightGradientFloats(size_t numWindows, size_t maxCols, size_t numWeights)
+	{
+		const size_t chunkSize = GroupSize * WeightGradSamplesPerThread;
+		const size_t maxChunks = (maxCols + chunkSize - 1) / chunkSize;
+
+		// The partials, the reduce kernel's table (two words a workgroup and four a module: at most six a weight), and
+		// the alignment of each module's partials (at most 15 floats)
+		return (numWindows * maxChunks * numWeights) + (21 * numWeights) + 1024;
+	}
+
+	inline size_t ConvNumWeights(int inChannels, int outChannels, int kernelSize, bool doBias)
+	{
+		return (size_t)kernelSize * outChannels * inChannels + (doBias ? outChannels : 0);
+	}
+
+	// output (+)= conv(input), then (if it has columns) addend added to the last addend.GetNumCols() columns of output
+	template <int InChannels, int OutChannels>
+	void RecordConvForward(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& output, const GpuParameters& weights,
+		int kernelSize, int dilation, bool doBias, bool accumulate, const GpuSpan<OutChannels>& addend = GpuSpan<OutChannels>())
+	{
+		assert(addend.GetNumCols() <= output.GetNumCols());
+
+		struct
+		{
+			uint32_t inOffset, inStride, outOffset, outStride, numCols, weights, addOffset, addStride, addCols;
+		} push = { input.GetOffset(), input.GetWindowStride(), output.GetOffset(), output.GetWindowStride(), (uint32_t)output.GetNumCols(), weights.offset,
+			addend.GetOffset(), addend.GetWindowStride(), (uint32_t)addend.GetNumCols() };
+
+		const bool add = (addend.GetNumCols() > 0);
+
+		GpuTrainingContext* context = output.GetContext();
+
+		context->Dispatch("conv_forward", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add }, push,
+			NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
+	}
+
+	// dInput (+)= conv^T(dOutput), then (if it has columns) dAddend added to the last dAddend.GetNumCols() columns of dInput
+	template <int InChannels, int OutChannels>
+	void RecordConvInputGradient(const GpuSpan<OutChannels>& dOutput, const GpuSpan<InChannels>& dInput, const GpuParameters& weights,
+		int kernelSize, int dilation, bool accumulate, const GpuSpan<InChannels>& dAddend = GpuSpan<InChannels>())
+	{
+		assert(dAddend.GetNumCols() <= dInput.GetNumCols());
+
+		struct
+		{
+			uint32_t dOutOffset, dOutStride, dInOffset, dInStride, numOutCols, numInCols, weights, addOffset, addStride, addCols;
+		} push = { dOutput.GetOffset(), dOutput.GetWindowStride(), dInput.GetOffset(), dInput.GetWindowStride(),
+			(uint32_t)dOutput.GetNumCols(), (uint32_t)dInput.GetNumCols(), weights.offset, dAddend.GetOffset(), dAddend.GetWindowStride(),
+			(uint32_t)dAddend.GetNumCols() };
+
+		const bool add = (dAddend.GetNumCols() > 0);
+
+		GpuTrainingContext* context = dInput.GetContext();
+
+		context->Dispatch("conv_input_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add }, push,
+			NumGroups(dInput.GetNumCols()), (uint32_t)context->GetNumWindows());
+	}
+
+	// dWeights += weight gradients over every window: per-chunk partial sums here, added to dWeights at the end of the
+	// submit (with every other module's)
+	template <int InChannels, int OutChannels>
+	void RecordConvWeightGradient(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& dOutput, const GpuParameters& dWeights,
+		int kernelSize, int dilation, bool doBias)
+	{
+		GpuTrainingContext* context = dOutput.GetContext();
+
+		const uint32_t numWindows = (uint32_t)context->GetNumWindows();
+		const uint32_t chunkSize = GroupSize * WeightGradSamplesPerThread;
+		const uint32_t numChunks = (uint32_t)((dOutput.GetNumCols() + chunkSize - 1) / chunkSize);
+
+		const uint32_t partials = context->AddGradientPartials(dWeights, (size_t)numWindows * numChunks);
+
+		struct
+		{
+			uint32_t inOffset, inStride, dOutOffset, dOutStride, numCols, partials, numChunks;
+		} sumPush = { input.GetOffset(), input.GetWindowStride(), dOutput.GetOffset(), dOutput.GetWindowStride(), (uint32_t)dOutput.GetNumCols(),
+			partials, numChunks };
+
+		context->Dispatch("conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, WeightGradSamplesPerThread },
+			sumPush, numChunks, numWindows, (uint32_t)kernelSize);
+	}
+
+	// One gradient block per tap, then one for the bias: the blocks cpugrad's Conv1DBackpropT and DenseBackpropT
+	// register, so the GPU's gradients and a cpugrad optimizer's match block for block
+	inline void AddConvWeightGradients(GpuTrainingContext* context, const GpuParameters& weights, const GpuParameters& dWeights,
+		int inChannels, int outChannels, int kernelSize, bool doBias)
+	{
+		const size_t tapWeights = (size_t)inChannels * outChannels;
+
+		for (int k = 0; k < kernelSize; k++)
+			context->AddWeightGradient(weights.Part(k * tapWeights, tapWeights), dWeights.Part(k * tapWeights, tapWeights));
+
+		if (doBias)
+			context->AddWeightGradient(weights.Part(kernelSize * tapWeights, outChannels), dWeights.Part(kernelSize * tapWeights, outChannels));
+	}
+
+	// Weights from cpugrad's serialization order ([out][in][k], then the bias) to the GPU's, and back
+	inline size_t ConvWeightIndex(int inChannels, int outChannels, int k, int o, int i)
+	{
+		return ((size_t)k * inChannels + i) * outChannels + o;
+	}
+
+	inline void SetConvWeights(std::vector<float>::iterator& inWeights, float* weights, int inChannels, int outChannels, int kernelSize, bool doBias)
+	{
+		for (int o = 0; o < outChannels; o++)
+			for (int i = 0; i < inChannels; i++)
+				for (int k = 0; k < kernelSize; k++)
+					weights[ConvWeightIndex(inChannels, outChannels, k, o, i)] = *(inWeights++);
+
+		if (doBias)
+		{
+			for (int o = 0; o < outChannels; o++)
+				weights[(size_t)kernelSize * outChannels * inChannels + o] = *(inWeights++);
+		}
+	}
+
+	inline void GetConvWeights(std::vector<float>::iterator& outWeights, const float* weights, int inChannels, int outChannels, int kernelSize, bool doBias)
+	{
+		for (int o = 0; o < outChannels; o++)
+			for (int i = 0; i < inChannels; i++)
+				for (int k = 0; k < kernelSize; k++)
+					*(outWeights++) = weights[ConvWeightIndex(inChannels, outChannels, k, o, i)];
+
+		if (doBias)
+		{
+			for (int o = 0; o < outChannels; o++)
+				*(outWeights++) = weights[(size_t)kernelSize * outChannels * inChannels + o];
+		}
+	}
+}

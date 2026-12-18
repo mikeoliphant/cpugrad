@@ -1,0 +1,47 @@
+#version 460
+
+// Adds the weight gradients' partial sums to the gradients, for every module of a submit at once:
+// grads[j] += sum over p of partials[p][j], one thread per gradient. A table in the arena gives each workgroup its job
+// (a module's gradients) and its first gradient, then each job's partials, numPartials, count and gradients. The
+// partials are added in order, so results repeat exactly.
+
+#include "common.glsl"
+
+// The table, as uints (the same memory as the arena)
+layout(std430, binding = 0) readonly buffer ArenaWords
+{
+	uint arenaWords[];
+};
+
+layout(push_constant) uniform Push
+{
+	uint table;
+	uint numGroups;
+} p;
+
+void main()
+{
+	const uint group = gl_WorkGroupID.x;
+
+	const uint job = arenaWords[p.table + 2 * group];
+	const uint first = arenaWords[p.table + 2 * group + 1];
+
+	const uint jobBase = p.table + 2 * p.numGroups + 4 * job;
+
+	const uint partials = arenaWords[jobBase];
+	const uint numPartials = arenaWords[jobBase + 1];
+	const uint count = arenaWords[jobBase + 2];
+	const uint grads = arenaWords[jobBase + 3];
+
+	const uint j = first + gl_LocalInvocationIndex;
+
+	if (j >= count)
+		return;
+
+	float total = 0.0;
+
+	for (uint partial = 0; partial < numPartials; partial++)
+		total += arena[partials + partial * count + j];
+
+	arena[grads + j] += total;
+}

@@ -63,6 +63,26 @@ namespace cpugrad
 	template <typename T, typename ModelType>
 	class TrainerWorkerT;
 
+	// Trains whole mini-batches in place of the CPU workers, on another device (such as a GPU). Its model must register
+	// the same weight blocks as the trainer's, in the same order.
+	template <typename T>
+	class MiniBatchTrainerT
+	{
+		public:
+			virtual ~MiniBatchTrainerT()
+			{
+			}
+
+			// For the "Training ..." message
+			virtual std::string GetDescription() = 0;
+
+			virtual void SetLoss(const LossSpec& spec) = 0;
+
+			// Forward, loss and backward for the batches, at the optimizer's weights, adding the weight gradients to the
+			// optimizer's. There are at most the trainer's mini-batch size of them, all the same size.
+			virtual void TrainMiniBatch(const std::vector<TrainingDataBatch>& batches, const T* input, const T* target, double lossScale, AdamOptimizerT<T>& optimizer) = 0;
+	};
+
 	// The training loss is set at runtime with SetLoss() (MSE by default). LossEvalType is the metric used to pick the best checkpoint.
 	template <typename T, typename ModelType, typename LossEvalType = ESRLossT<T>>
 	class ModelTrainerT
@@ -111,6 +131,18 @@ namespace cpugrad
 				{
 					worker->SetLoss(CreateLoss<T>(spec));
 				}
+
+				if (miniBatchTrainer)
+					miniBatchTrainer->SetLoss(spec);
+			}
+
+			// Train mini-batches with this instead of the CPU workers, which still do validation. Null for the CPU workers.
+			void SetMiniBatchTrainer(std::unique_ptr<MiniBatchTrainerT<T>> trainer)
+			{
+				miniBatchTrainer = std::move(trainer);
+
+				if (miniBatchTrainer)
+					miniBatchTrainer->SetLoss(lossSpec);
 			}
 
 			const LossSpec& GetLossSpec() const
@@ -214,7 +246,9 @@ namespace cpugrad
 				size_t totBatches = trainingData.Batches().size();
 				size_t numMiniBatches = (size_t)std::ceil((float)totBatches / (float)miniBatchSize);
 
-				std::cout << "Training " << trainingData.Batches().size() << " batches of size " << trainingSize << " (+" << receptiveField << ") using " << modelTrainerWorkers.size() << " threads" << std::endl;
+				const std::string trainingOn = miniBatchTrainer ? miniBatchTrainer->GetDescription() : std::format("{} threads", modelTrainerWorkers.size());
+
+				std::cout << "Training " << trainingData.Batches().size() << " batches of size " << trainingSize << " (+" << receptiveField << ") using " << trainingOn << std::endl;
 
 				std::vector<T> verifyOutput(verifySamples);
 
@@ -253,6 +287,26 @@ namespace cpugrad
 						size_t thisMiniBatchSize = std::min(miniBatchSize, (totBatches - currentBatchNum));
 
 						lossScale = 1.0f / (float)thisMiniBatchSize;
+
+						if (miniBatchTrainer)
+						{
+							auto first = trainingData.Batches().begin() + currentBatchNum;
+
+							const std::vector<TrainingDataBatch> miniBatch(first, first + thisMiniBatchSize);
+
+							currentBatchNum += thisMiniBatchSize;
+
+							auto trainStart = Clock::now();
+
+							miniBatchTrainer->TrainMiniBatch(miniBatch, input, target, lossScale, mainWorker->GetOptimizer());
+
+							trainDuration += (Clock::now() - trainStart);
+
+							mainWorker->GetOptimizer().ApplyGradients(1.0f);
+							mainWorker->GetOptimizer().ResetGradients();
+
+							continue;
+						}
 
 						for (auto& worker : modelTrainerWorkers)
 						{
@@ -408,6 +462,7 @@ namespace cpugrad
 			size_t bestEpoch = 0;
 			std::mt19937 rand;
 			std::vector<std::unique_ptr<Worker>> modelTrainerWorkers;
+			std::unique_ptr<MiniBatchTrainerT<T>> miniBatchTrainer;	// null: the workers train
 			Worker* mainWorker;
 			ModelType* modelBackprop;
 			LossSpec lossSpec;

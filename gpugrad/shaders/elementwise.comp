@@ -1,0 +1,57 @@
+#version 460
+
+// Span operations: dst = 0, dst = src, dst += src, dst *= scale, or dst = src after "front" zeroed columns (src has
+// front fewer columns than dst)
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint C = 1;
+layout(constant_id = 1) const uint OP = 0;	// 0 zero, 1 copy, 2 add, 3 scale, 4 copy with a zeroed front
+
+layout(push_constant) uniform Push
+{
+	uint srcOffset;
+	uint srcStride;
+	uint dstOffset;
+	uint dstStride;
+	uint numCols;		// dst's
+	float scale;
+	uint front;
+} p;
+
+void main()
+{
+	const uint t = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if (t >= p.numCols)
+		return;
+
+	const uint srcCol = (OP == 4) ? (t - p.front) : t;
+
+	const uint srcBase = p.srcOffset + window * p.srcStride + srcCol * C;
+	const uint dstBase = p.dstOffset + window * p.dstStride + t * C;
+
+	// Every load before the first store: in one buffer, the compiler can't move a load past a store, so loads after
+	// stores wait for them one at a time
+	float values[C];
+
+	for (uint c = 0; c < C; c++)
+	{
+		if (OP == 0)
+			values[c] = 0.0;
+		else if (OP == 1)
+			values[c] = arena[srcBase + c];
+		else if (OP == 2)
+			values[c] = arena[dstBase + c] + arena[srcBase + c];
+		else if (OP == 3)
+			values[c] = arena[dstBase + c] * p.scale;
+		else if (t < p.front)
+			values[c] = 0.0;
+		else
+			values[c] = arena[srcBase + c];
+	}
+
+	for (uint c = 0; c < C; c++)
+		arena[dstBase + c] = values[c];
+}

@@ -1,0 +1,83 @@
+#version 460
+
+// Conv1D forward (Dense is the K = 1 case): output[t] (+)= sum over k of W[k] input[t + k * D], plus the bias, plus
+// (with ADD) an addend in the last addCols columns.
+// Weights are [k][out][in], then the bias [out].
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint IN = 1;
+layout(constant_id = 1) const uint OUT = 1;
+layout(constant_id = 2) const uint K = 1;
+layout(constant_id = 3) const uint D = 1;
+layout(constant_id = 4) const bool HAS_BIAS = false;
+layout(constant_id = 5) const bool ACCUMULATE = false;	// add to the output (Conv1D) or set it (Dense)
+layout(constant_id = 6) const bool ADD = false;			// add the addend
+
+layout(push_constant) uniform Push
+{
+	uint inOffset;
+	uint inStride;
+	uint outOffset;
+	uint outStride;
+	uint numCols;		// output columns
+	uint weights;
+	uint addOffset;
+	uint addStride;
+	uint addCols;		// the addend's columns: the output's last ones
+} p;
+
+void main()
+{
+	const uint t = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if (t >= p.numCols)
+		return;
+
+	const uint inBase = p.inOffset + window * p.inStride;
+	const uint outBase = p.outOffset + window * p.outStride + t * OUT;
+
+	float sums[OUT];
+
+	for (uint o = 0; o < OUT; o++)
+		sums[o] = ACCUMULATE ? arena[outBase + o] : 0.0;
+
+	for (uint k = 0; k < K; k++)
+	{
+		const uint tap = inBase + (t + k * D) * IN;
+
+		float x[IN];
+
+		for (uint i = 0; i < IN; i++)
+			x[i] = arena[tap + i];
+
+		for (uint o = 0; o < OUT; o++)
+		{
+			for (uint i = 0; i < IN; i++)
+				sums[o] += arena[p.weights + (k * IN + i) * OUT + o] * x[i];
+		}
+	}
+
+	if (HAS_BIAS)
+	{
+		for (uint o = 0; o < OUT; o++)
+			sums[o] += arena[p.weights + K * OUT * IN + o];
+	}
+
+	if (ADD)
+	{
+		const uint front = p.numCols - p.addCols;
+
+		if (t >= front)
+		{
+			const uint addBase = p.addOffset + window * p.addStride + (t - front) * OUT;
+
+			for (uint o = 0; o < OUT; o++)
+				sums[o] += arena[addBase + o];
+		}
+	}
+
+	for (uint o = 0; o < OUT; o++)
+		arena[outBase + o] = sums[o];
+}

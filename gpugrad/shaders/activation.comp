@@ -1,0 +1,120 @@
+#version 460
+
+// Activations, element by element (so in place is fine), with the same math as cpugrad's Activation.h:
+//   forward:              c = f(a)
+//   backward:             c = b * f'(a), a = the forward input
+//   backward from output: c = b * f'(a), a = the forward output (LeakyReLU only)
+// With ADD_TAIL (forward only), c's last tailCols columns are also added to the tail span.
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint C = 1;
+layout(constant_id = 1) const uint TYPE = 0;	// cpugrad::ActivationType: 0 LeakyReLU, 1 FastTanh
+layout(constant_id = 2) const uint MODE = 0;	// 0 forward, 1 backward, 2 backward from output
+layout(constant_id = 3) const bool ADD_TAIL = false;
+
+layout(push_constant) uniform Push
+{
+	uint aOffset;
+	uint aStride;
+	uint bOffset;
+	uint bStride;
+	uint cOffset;
+	uint cStride;
+	uint numCols;
+	uint tailOffset;
+	uint tailStride;
+	uint tailCols;
+} p;
+
+// FastTanh (NAM Core's fast_tanh): f(x) = N(x) / D(x), N = x (A + A|x| + (B + C|x|) x^2), D = E + (E + x^2) |x + F x|x||
+const float A = 2.45550750702956;
+const float B = 0.893229853513558;
+const float CC = 0.821226666969744;
+const float E = 2.44506634652299;
+const float F = 0.814642734961073;
+
+float FastTanh(float x)
+{
+	const float ax = abs(x);
+	const float x2 = x * x;
+
+	return (x * (A + A * ax + (B + CC * ax) * x2)) / (E + (E + x2) * abs(x + F * x * ax));
+}
+
+// See FastTanhT::Backward() in cpugrad for the derivation
+float FastTanhDerivative(float x)
+{
+	const float ax = abs(x);
+	const float x2 = x * x;
+
+	const float pn = A + A * ax + (B + CC * ax) * x2;
+	const float dn = A + 2.0 * A * ax + 3.0 * B * x2 + 4.0 * CC * x2 * ax;
+
+	const float g = ax + F * x2;
+	const float d = E + (E + x2) * g;
+	const float xdd = 2.0 * x2 * g + (E + x2) * (ax + 2.0 * F * x2);
+
+	return (dn * d - pn * xdd) / (d * d);
+}
+
+void main()
+{
+	const uint t = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if (t >= p.numCols)
+		return;
+
+	const uint aBase = p.aOffset + window * p.aStride + t * C;
+	const uint bBase = p.bOffset + window * p.bStride + t * C;
+	const uint cBase = p.cOffset + window * p.cStride + t * C;
+
+	// Every load before the first store (see elementwise.comp)
+	float results[C];
+
+	for (uint c = 0; c < C; c++)
+	{
+		const float a = arena[aBase + c];
+
+		if (MODE == 0)
+		{
+			if (TYPE == 0)
+				results[c] = (a < 0.0) ? (a * 0.01) : a;
+			else
+				results[c] = FastTanh(a);
+		}
+		else
+		{
+			const float b = arena[bBase + c];
+
+			// LeakyReLU's slope is the same from its input or its output
+			if (TYPE == 0)
+				results[c] = (a < 0.0) ? (b * 0.01) : b;
+			else
+				results[c] = b * FastTanhDerivative(a);
+		}
+	}
+
+	const uint front = p.numCols - p.tailCols;
+	const bool inTail = ADD_TAIL && (t >= front);
+
+	const uint tailBase = p.tailOffset + window * p.tailStride + (t - front) * C;
+
+	float tail[C];
+
+	if (inTail)
+	{
+		for (uint c = 0; c < C; c++)
+			tail[c] = arena[tailBase + c] + results[c];
+	}
+
+	for (uint c = 0; c < C; c++)
+		arena[cBase + c] = results[c];
+
+	if (inTail)
+	{
+		for (uint c = 0; c < C; c++)
+			arena[tailBase + c] = tail[c];
+	}
+}

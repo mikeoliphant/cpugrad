@@ -1,0 +1,81 @@
+#version 460
+
+// Conv1D input gradient (Dense is the K = 1 case): dInput[u] (+)= sum over k of W[k]^T dOutput[u - k * D], plus (with
+// ADD) an addend in the last addCols columns.
+// One thread per input column, gathering from the output columns that read it, so no two threads write the same place.
+
+#include "common.glsl"
+
+layout(constant_id = 0) const uint IN = 1;
+layout(constant_id = 1) const uint OUT = 1;
+layout(constant_id = 2) const uint K = 1;
+layout(constant_id = 3) const uint D = 1;
+layout(constant_id = 4) const bool ACCUMULATE = false;	// add to dInput (Conv1D) or set it (Dense)
+layout(constant_id = 5) const bool ADD = false;			// add the addend
+
+layout(push_constant) uniform Push
+{
+	uint dOutOffset;
+	uint dOutStride;
+	uint dInOffset;
+	uint dInStride;
+	uint numOutCols;
+	uint numInCols;
+	uint weights;
+	uint addOffset;
+	uint addStride;
+	uint addCols;		// the addend's columns: dInput's last ones
+} p;
+
+void main()
+{
+	const uint u = gl_GlobalInvocationID.x;
+	const uint window = gl_WorkGroupID.y;
+
+	if (u >= p.numInCols)
+		return;
+
+	const uint dInBase = p.dInOffset + window * p.dInStride + u * IN;
+
+	float grads[IN];
+
+	for (uint i = 0; i < IN; i++)
+		grads[i] = ACCUMULATE ? arena[dInBase + i] : 0.0;
+
+	for (uint k = 0; k < K; k++)
+	{
+		const uint shift = k * D;
+
+		if ((u < shift) || ((u - shift) >= p.numOutCols))
+			continue;
+
+		const uint dOutBase = p.dOutOffset + window * p.dOutStride + (u - shift) * OUT;
+
+		float dOut[OUT];
+
+		for (uint o = 0; o < OUT; o++)
+			dOut[o] = arena[dOutBase + o];
+
+		for (uint i = 0; i < IN; i++)
+		{
+			for (uint o = 0; o < OUT; o++)
+				grads[i] += arena[p.weights + (k * IN + i) * OUT + o] * dOut[o];
+		}
+	}
+
+	if (ADD)
+	{
+		const uint front = p.numInCols - p.addCols;
+
+		if (u >= front)
+		{
+			const uint addBase = p.addOffset + window * p.addStride + (u - front) * IN;
+
+			for (uint i = 0; i < IN; i++)
+				grads[i] += arena[addBase + i];
+		}
+	}
+
+	for (uint i = 0; i < IN; i++)
+		arena[dInBase + i] = grads[i];
+}
