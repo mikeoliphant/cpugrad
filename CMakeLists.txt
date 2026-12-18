@@ -40,12 +40,19 @@ source_group(cpugrad FILES ${SOURCES})
 # gpugrad: the GPU (Vulkan) backend. Needs the Vulkan SDK (glslc, to compile the kernels, which are built into the
 # program). AUTO builds it when the SDK is found (on Windows, with the VULKAN_SDK environment variable set); ON makes a
 # missing SDK an error. Whether it was built: if (TARGET gpugrad).
+#
+# macOS (untested, so AUTO leaves it off there: use ON): Vulkan runs on MoltenVK, from LunarG's macOS Vulkan SDK.
+# Before configuring, run the SDK's setup-env.sh (it sets VULKAN_SDK and puts glslc on the path). The program finds
+# MoltenVK at run time through the loader: install the SDK's system-global files, or run setup-env.sh in the shell
+# that runs it.
 set(CPUGRAD_GPU AUTO CACHE STRING "Build gpugrad, the Vulkan GPU backend: AUTO (when the Vulkan SDK is found), ON or OFF")
 set_property(CACHE CPUGRAD_GPU PROPERTY STRINGS AUTO ON OFF)
 
 set(GPUGRAD_BUILD OFF)
 
-if (CPUGRAD_GPU STREQUAL "AUTO")
+if ((CPUGRAD_GPU STREQUAL "AUTO") AND APPLE)
+	message(STATUS "cpugrad: the GPU backend is untested on macOS, so it's only built with -DCPUGRAD_GPU=ON")
+elseif (CPUGRAD_GPU STREQUAL "AUTO")
 	find_package(Vulkan QUIET COMPONENTS glslc)
 
 	if (Vulkan_FOUND)

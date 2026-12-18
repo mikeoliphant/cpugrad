@@ -46,6 +46,22 @@ namespace gpugrad
 			VkInstanceCreateInfo instanceInfo{ VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
 			instanceInfo.pApplicationInfo = &appInfo;
 
+			std::vector<const char*> instanceExtensions;
+
+#ifdef __APPLE__
+			// macOS has Vulkan only through MoltenVK (on Metal), a "portability" implementation, which the loader lists
+			// only when asked to
+			if (HasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
+			{
+				instanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
+
+				instanceInfo.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+			}
+#endif
+
+			instanceInfo.enabledExtensionCount = (uint32_t)instanceExtensions.size();
+			instanceInfo.ppEnabledExtensionNames = instanceExtensions.data();
+
 			if (enableValidation)
 			{
 				instanceInfo.enabledLayerCount = 1;
@@ -75,6 +91,22 @@ namespace gpugrad
 		VkDevice GetDevice() const { return device; }
 		const std::string& GetName() const { return name; }
 		uint32_t GetSubgroupSize() const { return subgroupSize; }
+
+		// Whether a memory type has all these properties
+		bool HasMemoryType(VkMemoryPropertyFlags properties) const
+		{
+			VkPhysicalDeviceMemoryProperties memProps;
+			vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProps);
+
+			for (uint32_t i = 0; i < memProps.memoryTypeCount; i++)
+			{
+				if ((memProps.memoryTypes[i].propertyFlags & properties) == properties)
+					return true;
+			}
+
+			return false;
+		}
+
 		double GetTimestampPeriodNs() const { return timestampPeriodNs; }
 
 		DeviceBuffer CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties)
@@ -154,6 +186,40 @@ namespace gpugrad
 			if (LoadLibraryW(L"vulkan-1.dll") == nullptr)
 				throw std::runtime_error("no Vulkan driver found (vulkan-1.dll is missing): install or update the GPU's driver");
 #endif
+		}
+
+		static bool HasInstanceExtension(const char* extensionName)
+		{
+			uint32_t count = 0;
+			vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr);
+
+			std::vector<VkExtensionProperties> extensions(count);
+			vkEnumerateInstanceExtensionProperties(nullptr, &count, extensions.data());
+
+			for (const VkExtensionProperties& extension : extensions)
+			{
+				if (std::string(extension.extensionName) == extensionName)
+					return true;
+			}
+
+			return false;
+		}
+
+		bool HasDeviceExtension(const char* extensionName) const
+		{
+			uint32_t count = 0;
+			vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, nullptr);
+
+			std::vector<VkExtensionProperties> extensions(count);
+			vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &count, extensions.data());
+
+			for (const VkExtensionProperties& extension : extensions)
+			{
+				if (std::string(extension.extensionName) == extensionName)
+					return true;
+			}
+
+			return false;
 		}
 
 		void PickPhysicalDevice()
@@ -236,6 +302,16 @@ namespace gpugrad
 			VkDeviceCreateInfo deviceInfo{ VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
 			deviceInfo.queueCreateInfoCount = 1;
 			deviceInfo.pQueueCreateInfos = &queueInfo;
+
+			// A portability implementation (such as MoltenVK) must have its subset extension enabled. (The name's macro is
+			// in the beta extensions header.)
+			const char* portabilitySubset = "VK_KHR_portability_subset";
+
+			if (HasDeviceExtension(portabilitySubset))
+			{
+				deviceInfo.enabledExtensionCount = 1;
+				deviceInfo.ppEnabledExtensionNames = &portabilitySubset;
+			}
 
 			GPU_CHECK(vkCreateDevice(physicalDevice, &deviceInfo, nullptr, &device));
 
