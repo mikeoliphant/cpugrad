@@ -4,6 +4,8 @@
 
 #include <vulkan/vulkan.h>
 
+#include "Platform.h"
+
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -33,6 +35,8 @@ namespace gpugrad
 	public:
 		explicit GpuDevice(bool enableValidation = false)
 		{
+			CheckLoader();
+
 			VkApplicationInfo appInfo{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
 			appInfo.pApplicationName = "gpugrad";
 			appInfo.apiVersion = VK_API_VERSION_1_2;
@@ -142,6 +146,16 @@ namespace gpugrad
 		}
 
 	private:
+		// The Vulkan loader is delay-loaded on Windows (see CMakeLists.txt): check that it's there before the first
+		// call, which would otherwise end the program
+		static void CheckLoader()
+		{
+#ifdef _WIN32
+			if (LoadLibraryW(L"vulkan-1.dll") == nullptr)
+				throw std::runtime_error("no Vulkan driver found (vulkan-1.dll is missing): install or update the GPU's driver");
+#endif
+		}
+
 		void PickPhysicalDevice()
 		{
 			uint32_t count = 0;

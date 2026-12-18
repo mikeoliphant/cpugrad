@@ -37,11 +37,31 @@ target_link_libraries(cpugrad INTERFACE NeuralAudio)
 
 source_group(cpugrad FILES ${SOURCES})
 
-# gpugrad: the GPU (Vulkan) backend. Needs the Vulkan SDK (glslc, to compile the kernels, which are built into the program).
-option(CPUGRAD_GPU "Build gpugrad, the Vulkan GPU backend" OFF)
+# gpugrad: the GPU (Vulkan) backend. Needs the Vulkan SDK (glslc, to compile the kernels, which are built into the
+# program). AUTO builds it when the SDK is found (on Windows, with the VULKAN_SDK environment variable set); ON makes a
+# missing SDK an error. Whether it was built: if (TARGET gpugrad).
+set(CPUGRAD_GPU AUTO CACHE STRING "Build gpugrad, the Vulkan GPU backend: AUTO (when the Vulkan SDK is found), ON or OFF")
+set_property(CACHE CPUGRAD_GPU PROPERTY STRINGS AUTO ON OFF)
 
-if (CPUGRAD_GPU)
+set(GPUGRAD_BUILD OFF)
+
+if (CPUGRAD_GPU STREQUAL "AUTO")
+	find_package(Vulkan QUIET COMPONENTS glslc)
+
+	if (Vulkan_FOUND)
+		set(GPUGRAD_BUILD ON)
+
+		message(STATUS "cpugrad: Vulkan SDK found, building the GPU backend")
+	else()
+		message(STATUS "cpugrad: no Vulkan SDK (with glslc) found, building without the GPU backend")
+	endif()
+elseif (CPUGRAD_GPU)
 	find_package(Vulkan REQUIRED COMPONENTS glslc)
+
+	set(GPUGRAD_BUILD ON)
+endif()
+
+if (GPUGRAD_BUILD)
 
 	set(GPUGRAD_SHADER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/gpugrad/shaders)
 	set(GPUGRAD_SPIRV_DIR ${CMAKE_CURRENT_BINARY_DIR}/gpugrad-spirv)
@@ -88,6 +108,15 @@ if (CPUGRAD_GPU)
 	add_dependencies(gpugrad gpugrad-shaders)
 	target_include_directories(gpugrad INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/gpugrad ${CMAKE_CURRENT_SOURCE_DIR}/cpugrad ${GPUGRAD_SPIRV_DIR})
 	target_link_libraries(gpugrad INTERFACE cpugrad Vulkan::Vulkan)
+
+	# The Vulkan loader loads only when the GPU is first used, so a program built with gpugrad still starts (and
+	# trains on the CPU) on a machine without one: GpuDevice checks for it first, and throws if it's missing.
+	# TODO: Linux and macOS still link the loader (libvulkan) normally, so such a build needs it to start at all.
+	# Loading it with dlopen (and the functions through vkGetInstanceProcAddr) would fix that.
+	if (MSVC)
+		target_link_options(gpugrad INTERFACE /DELAYLOAD:vulkan-1.dll)
+		target_link_libraries(gpugrad INTERFACE delayimp)
+	endif()
 
 	source_group(gpugrad FILES ${GPUGRAD_SOURCES})
 endif()
