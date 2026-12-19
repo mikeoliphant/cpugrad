@@ -1,6 +1,6 @@
 # cpugrad
 
-cpugrad is a c++ machine learning library focused on high performance training on CPUs.
+cpugrad is a c++ machine learning library focused on high performance training on both CPU and GPU.
 
 It is currently very much a work in progress. Currently it is mostly targeting time series data (ie: audio samples).
 
@@ -10,7 +10,7 @@ Features so far:
 - Dense layers
 - Causal 1D convolution layers
 - Threaded mini-batching
-- MSE and ESR loss
+- MSE, ESR, an MR-STFT loss
 - "Adam" optimizer
 - Arena-based memory buffer allocation
 
