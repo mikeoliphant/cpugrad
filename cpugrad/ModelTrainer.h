@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <filesystem>
@@ -10,6 +11,7 @@
 #include <thread>
 #include <barrier>
 #include <atomic>
+#include <optional>
 #include <random>
 
 #include "BatchBuffer.h"
@@ -271,6 +273,68 @@ namespace cpugrad
 
 				WorkerPoolT<Worker> workerPool(modelTrainerWorkers);
 
+				// While a mini-batch trainer trains, the CPU workers are free, so each epoch is validated on workers 1 and
+				// up while the next one trains. (Worker 0's model is the optimizer's, which training changes.) The results
+				// are the same as validating straight away; only the epoch's line is printed an epoch later.
+				const bool overlapValidation = (miniBatchTrainer != nullptr) && (numWorkers > 1);
+
+				const size_t numValidators = numWorkers - 1;
+				const size_t numLossStats = lossFunction->GetNumMeanStatistics();
+
+				std::barrier<> validatorBarrier((std::ptrdiff_t)std::max(numValidators, (size_t)1));
+
+				std::vector<std::vector<double>> lossStats(numWorkers, std::vector<double>(numLossStats, 0.0));
+				double overlappedTrainingLoss = 0;	// for a loss without mean statistics
+				std::vector<Clock::time_point> validatorFinish(numWorkers);
+
+				// The epoch being validated in the background
+				struct PendingValidation
+				{
+					size_t Epoch;
+					float LearningRate;
+					EpochTimes Times;
+					Clock::time_point Start;
+				};
+
+				std::optional<PendingValidation> pending;
+
+				// Finishes the pending validation, and reports its epoch. Returns false if training should stop.
+				auto finishPending = [&]()
+				{
+					workerPool.Wait();
+
+					Clock::time_point finish = pending->Start;
+
+					for (size_t w = 1; w < numWorkers; w++)
+						finish = std::max(finish, validatorFinish[w]);
+
+					pending->Times.Verify = std::chrono::duration<double>(finish - pending->Start).count();
+
+					double trainingLoss = overlappedTrainingLoss;
+
+					if (numLossStats > 0)
+					{
+						// Added up in the same order as MeanLossOnWorkers(), for the same result
+						std::vector<double> stats(numLossStats, 0.0);
+
+						for (auto& partStats : lossStats)
+						{
+							for (size_t s = 0; s < numLossStats; s++)
+								stats[s] += partStats[s];
+						}
+
+						trainingLoss = lossFunction->MeanLossFromStatistics(stats.data(), verifySamples - receptiveField);
+					}
+
+					// Worker 1 still has the epoch's weights
+					const bool keepGoing = ReportEpoch(pending->Epoch, pending->LearningRate, pending->Times, trainingLoss, verifyOutput.data(), verifyTarget, verifySamples,
+						*modelTrainerWorkers[1]->GetModel());
+
+					pending.reset();
+
+					return keepGoing;
+				};
+
 				for (size_t epoch = 0; epoch < maxEpochs; epoch++)
 				{
 					auto epochStart = Clock::now();
@@ -353,6 +417,72 @@ namespace cpugrad
 						worker->AddDurations(threadTotalDuration, threadForwardDuration, threadBackDuration);
 					}
 
+					EpochTimes times;
+
+					times.Train = std::chrono::duration<double>(trainDuration).count();
+					times.ThreadTotal = std::chrono::duration<double>(threadTotalDuration).count();
+					times.ThreadForward = std::chrono::duration<double>(threadForwardDuration).count();
+					times.ThreadBack = std::chrono::duration<double>(threadBackDuration).count();
+					times.Overlapped = overlapValidation;
+
+					if (overlapValidation)
+					{
+						// The previous epoch's validation ran while this one trained
+						const bool keepGoing = pending ? finishPending() : true;
+
+						for (size_t w = 1; w < numWorkers; w++)
+						{
+							modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
+						}
+
+						for (auto& partStats : lossStats)
+							std::fill(partStats.begin(), partStats.end(), 0.0);
+
+						const T* validationOutput = verifyOutput.data() + receptiveField;
+						const T* validationTarget = verifyTarget + receptiveField;
+						const size_t validationSamples = verifySamples - receptiveField;
+
+						auto validationStart = Clock::now();
+
+						workerPool.Start([&, validationOutput, validationTarget, validationSamples](Worker& worker, size_t w)
+						{
+							if (w == 0)
+								return;
+
+							const size_t v = w - 1;
+
+							worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, v, numValidators);
+
+							validatorBarrier.arrive_and_wait();
+
+							// The training loss on the validation data, for display: in numWorkers parts, as
+							// MeanLossOnWorkers() splits it, so it adds up to the same result
+							if (numLossStats > 0)
+							{
+								for (size_t part = v; part < numWorkers; part += numValidators)
+									worker.GetLoss().AccumulateMeanStatistics(validationOutput, validationTarget, validationSamples, part, numWorkers, lossStats[part].data());
+							}
+							else if (v == 0)
+							{
+								overlappedTrainingLoss = worker.GetLoss().GetMeanLoss(validationOutput, validationTarget, validationSamples);
+							}
+
+							validatorFinish[w] = Clock::now();
+						});
+
+						// The epoch's time is up to here, so the epoch times add up to the time taken
+						times.Epoch = std::chrono::duration<double>(Clock::now() - epochStart).count();
+
+						pending = PendingValidation{ epoch, learningRate, times, validationStart };
+
+						if (!keepGoing)
+							break;
+
+						learningRate *= learningRateDecay;
+
+						continue;
+					}
+
 					auto verifyStart = Clock::now();
 
 					// Validate on all workers, each taking every numWorkers'th chunk. The other workers last got the main
@@ -364,61 +494,22 @@ namespace cpugrad
 
 					workerPool.Run([&](Worker& worker, size_t w) { worker.VerifyModel(verifyInput, verifyOutput.data(), verifySamples, w, numWorkers); });
 
-					double verifyTime = std::chrono::duration<double>(Clock::now() - verifyStart).count();
+					times.Verify = std::chrono::duration<double>(Clock::now() - verifyStart).count();
 
 					// The training loss on the validation data, for display (MR-STFT over 9 s takes a while, so split it across workers)
 					double trainingLoss = MeanLossOnWorkers(workerPool, verifyOutput.data() + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField);
 
-					double epochTime = std::chrono::duration<double>(Clock::now() - epochStart).count();
+					times.Epoch = std::chrono::duration<double>(Clock::now() - epochStart).count();
 
-					if (epoch == 0)
-					{
-						double trainTime = std::chrono::duration<double>(trainDuration).count();
-
-						std::cout << "Train: " << trainTime << " Verify: " << verifyTime << " Other: " << (epochTime - trainTime - verifyTime) << std::endl;
-
-						double threadTotalTime = std::chrono::duration<double>(threadTotalDuration).count();
-						double threadForwardTime = std::chrono::duration<double>(threadForwardDuration).count();
-						double threadBackTime = std::chrono::duration<double>(threadBackDuration).count();
-
-						std::cout << "Thread - Forward: " << threadForwardTime << " Back: " << threadBackTime << " Other: " << (threadTotalTime - threadForwardTime - threadBackTime) << std::endl;
-					}
-
-					std::cout << "Epoch " << std::format("{:3d}", (epoch + 1)) << ": " << std::format("{:.2f}", epochTime) << "s LR: " << std::format("{:.5f}", learningRate) << " " << lossFunction->GetName() << ": " << std::format("{:.8f}", trainingLoss);
-
-					// The best epoch is picked by the evaluation loss, computed on one thread so the choice doesn't depend on the thread count
-					double err = lossEvalFunction.GetMeanLoss(verifyOutput.data() + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField);
-
-					if (lossEvalFunction.GetName() != lossFunction->GetName())
-					{
-						std::cout << " " << lossEvalFunction.GetName() << ": " << std::format("{:.8f}", err);
-					}
-
-					if (err < minLoss)
-					{
-						// save weights
-						auto it = bestWeights.begin();
-
-						modelBackprop->GetWeights(it);
-
-						std::cout << " *";
-
-						minLoss = err;
-						bestEpoch = epoch + 1;
-					}
-
-					std::cout << std::endl;
-
-					epochsCompleted = epoch + 1;
-
-					if (epochCallback)
-					{
-						if (!epochCallback(epoch, err))
-							break;
-					}
+					if (!ReportEpoch(epoch, learningRate, times, trainingLoss, verifyOutput.data(), verifyTarget, verifySamples, *modelBackprop))
+						break;
 
 					learningRate *= learningRateDecay;
 				}
+
+				// The last epoch's validation, if it's still running
+				if (pending)
+					finishPending();
 			}
 
 			void TrainIdentity(std::vector<float>& data)
@@ -438,6 +529,69 @@ namespace cpugrad
 
 		private:
 			using Worker = TrainerWorkerT<T, ModelType>;
+
+			// An epoch's times, in seconds, for its report
+			struct EpochTimes
+			{
+				double Epoch = 0;
+				double Train = 0;
+				double Verify = 0;
+				double ThreadTotal = 0;
+				double ThreadForward = 0;
+				double ThreadBack = 0;
+				bool Overlapped = false;	// validated while the next epoch trained, so Verify isn't part of Epoch
+			};
+
+			// Prints an epoch's line (and for the first, its times), and keeps its weights (from weightsModel, which has
+			// them) if it's the best so far. verifyOutput is the model's output on the validation data. Returns false if
+			// the epoch callback says to stop.
+			bool ReportEpoch(size_t epoch, float learningRate, const EpochTimes& times, double trainingLoss, const T* verifyOutput, const T* verifyTarget, size_t verifySamples,
+				ModelType& weightsModel)
+			{
+				const size_t receptiveField = modelBackprop->GetReceptiveField();
+
+				if (epoch == 0)
+				{
+					if (times.Overlapped)
+						std::cout << "Train: " << times.Train << " Other: " << (times.Epoch - times.Train) << " Verify: " << times.Verify << " (during the next epoch)" << std::endl;
+					else
+						std::cout << "Train: " << times.Train << " Verify: " << times.Verify << " Other: " << (times.Epoch - times.Train - times.Verify) << std::endl;
+
+					std::cout << "Thread - Forward: " << times.ThreadForward << " Back: " << times.ThreadBack << " Other: " << (times.ThreadTotal - times.ThreadForward - times.ThreadBack) << std::endl;
+				}
+
+				std::cout << "Epoch " << std::format("{:3d}", (epoch + 1)) << ": " << std::format("{:.2f}", times.Epoch) << "s LR: " << std::format("{:.5f}", learningRate) << " " << lossFunction->GetName() << ": " << std::format("{:.8f}", trainingLoss);
+
+				// The best epoch is picked by the evaluation loss, computed on one thread so the choice doesn't depend on the thread count
+				double err = lossEvalFunction.GetMeanLoss(verifyOutput + receptiveField, verifyTarget + receptiveField, verifySamples - receptiveField);
+
+				if (lossEvalFunction.GetName() != lossFunction->GetName())
+				{
+					std::cout << " " << lossEvalFunction.GetName() << ": " << std::format("{:.8f}", err);
+				}
+
+				if (err < minLoss)
+				{
+					// save weights
+					auto it = bestWeights.begin();
+
+					weightsModel.GetWeights(it);
+
+					std::cout << " *";
+
+					minLoss = err;
+					bestEpoch = epoch + 1;
+				}
+
+				std::cout << std::endl;
+
+				epochsCompleted = epoch + 1;
+
+				if (epochCallback)
+					return epochCallback(epoch, err);
+
+				return true;
+			}
 
 			// Mean training loss, split across the workers (each with its own loss instance) if the loss supports it
 			double MeanLossOnWorkers(WorkerPoolT<Worker>& workerPool, const T* output, const T* target, size_t numSamples)

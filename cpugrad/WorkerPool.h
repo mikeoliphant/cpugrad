@@ -14,8 +14,9 @@
 namespace cpugrad
 {
 	// A thread for each worker, pinned to the worker's core (Worker::PinThread()), that runs one task per round. Run()
-	// sets the task and runs a round on all the workers, returning when they have all finished. The threads stop when
-	// the pool is destroyed. The workers must outlive the pool.
+	// sets the task and runs a round on all the workers, returning when they have all finished. Start() and Wait() do the
+	// same in two parts, so the calling thread can do other work while the round runs. The threads stop when the pool is
+	// destroyed. The workers must outlive the pool.
 	template <typename Worker>
 	class WorkerPoolT
 	{
@@ -54,6 +55,10 @@ namespace cpugrad
 
 			~WorkerPoolT()
 			{
+				// A round still running (Start() without Wait(), as when an exception leaves the caller) finishes first
+				if (running)
+					Wait();
+
 				// Release the threads from their start barrier with the stop flag set, so they exit. The jthreads then
 				// join as they're destroyed, before the barriers and the task (declared before them).
 				for (auto& t : threads)
@@ -72,16 +77,34 @@ namespace cpugrad
 			// Runs the task on every worker (each on its own thread), returning when they have all finished
 			void Run(Task newTask)
 			{
+				Start(std::move(newTask));
+
+				Wait();
+			}
+
+			// Starts the task on every worker and returns at once. Wait() must be called before the next Start() or Run().
+			void Start(Task newTask)
+			{
 				task = std::move(newTask);
 
 				startBarrier.arrive_and_wait();
+
+				running = true;
+			}
+
+			// Returns when the round Start() began has finished on every worker
+			void Wait()
+			{
 				finishBarrier.arrive_and_wait();
+
+				running = false;
 			}
 
 		private:
 			Task task;
 			std::barrier<> startBarrier;
 			std::barrier<> finishBarrier;
+			bool running = false;	// between Start() and Wait()
 			std::vector<std::jthread> threads;
 	};
 }
