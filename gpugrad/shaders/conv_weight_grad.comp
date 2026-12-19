@@ -3,8 +3,12 @@
 // SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
 // SPDX-License-Identifier: MIT
 
-// Conv1D weight gradients (Dense is the K = 1 case), for one tap (gl_WorkGroupID.z = k) over one chunk of one window:
-// sum over t of dOutput[t] (x) input[t + k * D], and for tap 0 the bias gradient, sum over t of dOutput[t].
+// Conv1D weight gradients (Dense is the K = 1 case), for one tap over one chunk of one window: sum over t of
+// dOutput[t] (x) input[t + k * D], and for tap 0 the bias gradient, sum over t of dOutput[t].
+//
+// A workgroup does OUT_TILE of the tap's output channels (gl_WorkGroupID.z = k * the number of tiles + the tile), so
+// each thread's sums fit in registers: at 16 x 16 channels, all of a tap's would spill to memory, which is many times
+// slower.
 //
 // Each thread keeps its sums in registers, then the group adds them up (subgroup adds, then the subgroups in order)
 // into one partial sum per chunk, laid out like the gradients. reduce_partials.comp adds the partials to the gradients.
@@ -20,6 +24,7 @@ layout(constant_id = 2) const uint K = 1;
 layout(constant_id = 3) const uint D = 1;
 layout(constant_id = 4) const bool HAS_BIAS = false;
 layout(constant_id = 5) const uint SAMPLES_PER_THREAD = 16;
+layout(constant_id = 6) const uint OUT_TILE = 1;	// divides OUT
 
 layout(push_constant) uniform Push
 {
@@ -35,7 +40,9 @@ layout(push_constant) uniform Push
 const uint CHUNK_SIZE = GROUP_SIZE * SAMPLES_PER_THREAD;
 const uint TAP_WEIGHTS = OUT * IN;
 const uint NUM_GRADS = K * TAP_WEIGHTS + (HAS_BIAS ? OUT : 0);
-const uint NUM_SUMS = TAP_WEIGHTS + OUT;	// one tap's weights, then the bias
+const uint NUM_TILES = OUT / OUT_TILE;
+const uint TILE_WEIGHTS = OUT_TILE * IN;
+const uint NUM_SUMS = TILE_WEIGHTS + OUT_TILE;	// the tile's weights ([in][tile output]), then its bias
 
 shared float subgroupSums[MAX_SUBGROUPS * NUM_SUMS];
 
@@ -43,7 +50,8 @@ void main()
 {
 	const uint chunk = gl_WorkGroupID.x;
 	const uint window = gl_WorkGroupID.y;
-	const uint k = gl_WorkGroupID.z;
+	const uint k = gl_WorkGroupID.z / NUM_TILES;
+	const uint outStart = (gl_WorkGroupID.z % NUM_TILES) * OUT_TILE;
 	const uint lane = gl_LocalInvocationIndex;
 
 	const bool doBias = HAS_BIAS && (k == 0);
@@ -63,22 +71,22 @@ void main()
 		if (t >= p.numCols)
 			break;
 
-		float dOut[OUT];
+		float dOut[OUT_TILE];
 		float x[IN];
 
-		for (uint o = 0; o < OUT; o++)
-			dOut[o] = arena[dOutBase + t * OUT + o];
+		for (uint o = 0; o < OUT_TILE; o++)
+			dOut[o] = arena[dOutBase + t * OUT + outStart + o];
 
 		for (uint i = 0; i < IN; i++)
 			x[i] = arena[inBase + (t + k * D) * IN + i];
 
-		for (uint o = 0; o < OUT; o++)
+		for (uint o = 0; o < OUT_TILE; o++)
 		{
 			for (uint i = 0; i < IN; i++)
-				sums[i * OUT + o] += dOut[o] * x[i];
+				sums[i * OUT_TILE + o] += dOut[o] * x[i];
 
 			if (doBias)
-				sums[TAP_WEIGHTS + o] += dOut[o];
+				sums[TILE_WEIGHTS + o] += dOut[o];
 		}
 	}
 
@@ -93,7 +101,7 @@ void main()
 	barrier();
 
 	const uint partialBase = p.partials + (window * p.numChunks + chunk) * NUM_GRADS;
-	const uint numSums = doBias ? NUM_SUMS : TAP_WEIGHTS;
+	const uint numSums = doBias ? NUM_SUMS : TILE_WEIGHTS;
 
 	for (uint j = lane; j < numSums; j += GROUP_SIZE)
 	{
@@ -102,8 +110,10 @@ void main()
 		for (uint sg = 0; sg < gl_NumSubgroups; sg++)
 			total += subgroupSums[sg * NUM_SUMS + j];
 
-		// The bias gradient goes after all the taps' weights
-		const uint destination = (j < TAP_WEIGHTS) ? (k * TAP_WEIGHTS + j) : (K * TAP_WEIGHTS + (j - TAP_WEIGHTS));
+		// The tile's weights are a slice of each input's column of the tap. The bias gradient goes after all the taps'
+		// weights.
+		const uint destination = (j < TILE_WEIGHTS) ? (k * TAP_WEIGHTS + (j / OUT_TILE) * OUT + outStart + (j % OUT_TILE))
+			: (K * TAP_WEIGHTS + outStart + (j - TILE_WEIGHTS));
 
 		arena[partialBase + destination] = total;
 	}

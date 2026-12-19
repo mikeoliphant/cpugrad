@@ -14,6 +14,23 @@ namespace gpugrad
 	// Samples each thread sums in the weight-gradient kernel: SAMPLES_PER_THREAD in conv_weight_grad.comp
 	constexpr uint32_t WeightGradSamplesPerThread = 16;
 
+	// The most weight sums each thread of the weight-gradient kernel keeps (in registers). At 16 x 16 channels, all 272
+	// (with the 32 inputs it loads) spilled to memory on an RX 6700, 35 times slower than 8 x 8. Halves (128) were faster
+	// than quarters (64): 12 vs 19 ms a step.
+	constexpr uint32_t WeightGradMaxSums = 128;
+
+	// The output channels each workgroup of the weight-gradient kernel does: OUT_TILE in conv_weight_grad.comp. The
+	// largest divisor of outChannels that keeps the sums to WeightGradMaxSums (all of them at 8 x 8 and smaller).
+	inline uint32_t WeightGradOutTile(uint32_t inChannels, uint32_t outChannels)
+	{
+		uint32_t tile = outChannels;
+
+		while ((tile > 1) && ((outChannels % tile != 0) || (tile * inChannels > WeightGradMaxSums)))
+			tile--;
+
+		return tile;
+	}
+
 	// The most memory the weight gradients' partial sums can need (see GpuTrainingContext::AddGradientPartials()), for
 	// numWeights weights over windows of at most maxCols columns
 	inline size_t MaxWeightGradientFloats(size_t numWindows, size_t maxCols, size_t numWeights)
@@ -94,8 +111,11 @@ namespace gpugrad
 		} sumPush = { input.GetOffset(), input.GetWindowStride(), dOutput.GetOffset(), dOutput.GetWindowStride(), (uint32_t)dOutput.GetNumCols(),
 			partials, numChunks };
 
-		context->Dispatch("conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, WeightGradSamplesPerThread },
-			sumPush, numChunks, numWindows, (uint32_t)kernelSize);
+		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels);
+		const uint32_t numTiles = OutChannels / outTile;
+
+		context->Dispatch("conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, WeightGradSamplesPerThread, outTile },
+			sumPush, numChunks, numWindows, (uint32_t)kernelSize * numTiles);
 	}
 
 	// One gradient block per tap, then one for the bias: the blocks cpugrad's Conv1DBackpropT and DenseBackpropT
