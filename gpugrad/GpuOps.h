@@ -57,7 +57,7 @@ namespace gpugrad
 
 		GpuTrainingContext* context = to.GetContext();
 
-		context->Dispatch("elementwise", { Channels, (uint32_t)op }, push, NumGroups(to.GetNumCols()), (uint32_t)context->GetNumWindows());
+		context->DispatchWrites({ context->RangeOf(to) }, "elementwise", { Channels, (uint32_t)op }, push, NumGroups(to.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
 	template <int Channels>

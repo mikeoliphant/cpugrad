@@ -79,7 +79,7 @@ namespace gpugrad
 
 			GpuTrainingContext* context = c.GetContext();
 
-			context->Dispatch("activation", { Channels, (uint32_t)type, (uint32_t)mode, addTail }, push, NumGroups(c.GetNumCols()),
+			context->DispatchWrites({ context->RangeOf(c), context->RangeOf(tailTo) }, "activation", { Channels, (uint32_t)type, (uint32_t)mode, addTail }, push, NumGroups(c.GetNumCols()),
 				(uint32_t)context->GetNumWindows());
 		}
 

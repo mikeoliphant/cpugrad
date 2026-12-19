@@ -65,7 +65,7 @@ namespace gpugrad
 
 		GpuTrainingContext* context = output.GetContext();
 
-		context->Dispatch("conv_forward", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add }, push,
+		context->DispatchWrites({ context->RangeOf(output) }, "conv_forward", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add }, push,
 			NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -87,7 +87,7 @@ namespace gpugrad
 
 		GpuTrainingContext* context = dInput.GetContext();
 
-		context->Dispatch("conv_input_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add }, push,
+		context->DispatchWrites({ context->RangeOf(dInput) }, "conv_input_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add }, push,
 			NumGroups(dInput.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -114,7 +114,7 @@ namespace gpugrad
 		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels);
 		const uint32_t numTiles = OutChannels / outTile;
 
-		context->Dispatch("conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, WeightGradSamplesPerThread, outTile },
+		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, WeightGradSamplesPerThread, outTile },
 			sumPush, numChunks, numWindows, (uint32_t)kernelSize * numTiles);
 	}
 

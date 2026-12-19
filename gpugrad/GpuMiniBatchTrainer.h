@@ -68,6 +68,10 @@ namespace gpugrad
 
 				context.SetProfiling(profile.level >= 2);
 			}
+
+			// A barrier after every kernel, for checking whether a wrong result comes from a missing barrier
+			if (const char* fullBarriers = std::getenv("CPUGRAD_GPU_FULL_BARRIERS"))
+				context.SetFullBarriers(std::atoi(fullBarriers) != 0);
 		}
 
 		~GpuMiniBatchTrainerT() override

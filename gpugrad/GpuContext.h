@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <string>
@@ -109,6 +110,23 @@ namespace gpugrad
 		size_t GetNumWindows() const
 		{
 			return numWindows;
+		}
+
+		// The arena words a span covers, in every window
+		template <int Channels>
+		GpuRange RangeOf(const GpuSpan<Channels>& span) const
+		{
+			if (span.GetNumCols() == 0)
+				return {};
+
+			return { span.GetOffset(), span.GetOffset() + (uint32_t)((numWindows - 1) * span.GetWindowStride() + span.GetNumCols() * Channels) };
+		}
+
+		// A barrier after every kernel, as before weight-gradient kernels skipped theirs: for checking whether a wrong
+		// result comes from a missing barrier
+		void SetFullBarriers(bool full)
+		{
+			fullBarriers = full;
 		}
 
 		GpuArena& GetBufferArena()
@@ -289,6 +307,9 @@ namespace gpugrad
 
 			GPU_CHECK(vkBeginCommandBuffer(commandBuffer, &beginInfo));
 
+			deferredReads.clear();
+			barrierPending = false;
+
 			if (parametersChanged)
 			{
 				VkBufferCopy region{ 0, 0, parameterSize * sizeof(float) };
@@ -315,31 +336,67 @@ namespace gpugrad
 		}
 
 		// Records one kernel, then a barrier so the next kernel sees its results. The push constants are the kernel's
-		// Push block (at most MaxPushConstants uints); the specialization constants have ids 0, 1, 2, ...
+		// Push block (at most MaxPushConstants uints); the specialization constants have ids 0, 1, 2, ... What the
+		// kernel writes isn't declared, so it also waits for any weight-gradient kernels before it.
 		template <typename PushT>
 		void Dispatch(const std::string& shader, const std::vector<uint32_t>& specialization, const PushT& push, uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ = 1)
 		{
-			static_assert(sizeof(PushT) <= MaxPushConstants * sizeof(uint32_t));
+			FlushDeferredBarrier();
 
-			vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines->Get(shader, specialization));
-			vkCmdPushConstants(commandBuffer, pipelines->GetLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushT), &push);
-			vkCmdDispatch(commandBuffer, groupsX, groupsY, groupsZ);
+			RecordDispatch(shader, specialization, push, groupsX, groupsY, groupsZ);
 
-			numDispatches++;
+			EndDispatch(shader, true);
+		}
 
-			Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-
-			if (profiling && (profiledDispatches.size() < MaxProfiledDispatches))
+		// Dispatch(), for a kernel that writes only the given ranges: it only waits for the weight-gradient kernels before
+		// it (see DispatchWeightGradient()) if it writes what they read
+		template <typename PushT>
+		void DispatchWrites(std::initializer_list<GpuRange> writes, const std::string& shader, const std::vector<uint32_t>& specialization, const PushT& push,
+			uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ = 1)
+		{
+			for (const GpuRange& write : writes)
 			{
-				vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 2 + (uint32_t)profiledDispatches.size());
+				if (std::any_of(deferredReads.begin(), deferredReads.end(), [&](const GpuRange& read) { return read.Overlaps(write); }))
+				{
+					FlushDeferredBarrier();
 
-				profiledDispatches.push_back(shader);
+					break;
+				}
 			}
+
+			RecordDispatch(shader, specialization, push, groupsX, groupsY, groupsZ);
+
+			EndDispatch(shader, true);
+		}
+
+		// Records a weight-gradient kernel without the barrier after it, so the kernels after it can run alongside it
+		// (3-8% faster steps). It reads the given ranges, and writes only its gradient partials (AddGradientPartials()),
+		// which only the gradient reduce reads. The barrier comes before the next kernel that writes what it reads (as
+		// DispatchWrites() declares), any Dispatch() kernel, the reduce, and transfers.
+		template <typename PushT>
+		void DispatchWeightGradient(std::initializer_list<GpuRange> reads, const std::string& shader, const std::vector<uint32_t>& specialization, const PushT& push,
+			uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ = 1)
+		{
+			RecordDispatch(shader, specialization, push, groupsX, groupsY, groupsZ);
+
+			if (fullBarriers)
+			{
+				EndDispatch(shader, true);
+
+				return;
+			}
+
+			deferredReads.insert(deferredReads.end(), reads.begin(), reads.end());
+			barrierPending = true;
+
+			EndDispatch(shader, false);
 		}
 
 		// Records copying numWords words to the arena at offset (through the host copy), for the kernels after it
 		void RecordUpload(uint32_t offset, const void* words, size_t numWords)
 		{
+			FlushDeferredBarrier();
+
 			std::memcpy(HostMemory() + offset, words, numWords * sizeof(uint32_t));
 
 			VkBufferCopy region{ offset * sizeof(float), offset * sizeof(float), numWords * sizeof(uint32_t) };
@@ -355,6 +412,8 @@ namespace gpugrad
 		{
 			if (!pendingReduces.empty())
 				RecordGradientReduce();
+
+			FlushDeferredBarrier();
 
 			VkBufferCopy region{ 0, 0, parameterSize * sizeof(float) };
 
@@ -444,6 +503,54 @@ namespace gpugrad
 			return static_cast<float*>(staging.mapped);
 		}
 
+		template <typename PushT>
+		void RecordDispatch(const std::string& shader, const std::vector<uint32_t>& specialization, const PushT& push, uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ)
+		{
+			static_assert(sizeof(PushT) <= MaxPushConstants * sizeof(uint32_t));
+
+			vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines->Get(shader, specialization));
+			vkCmdPushConstants(commandBuffer, pipelines->GetLayout(), VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushT), &push);
+			vkCmdDispatch(commandBuffer, groupsX, groupsY, groupsZ);
+
+			numDispatches++;
+		}
+
+		// After a kernel: the barrier (which also covers any weight-gradient kernels before it), and its profiling timestamp
+		void EndDispatch(const std::string& shader, bool barrier)
+		{
+			if (barrier)
+			{
+				Barrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+
+				deferredReads.clear();
+				barrierPending = false;
+			}
+
+			if (profiling && (profiledDispatches.size() < MaxProfiledDispatches))
+			{
+				vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 2 + (uint32_t)profiledDispatches.size());
+
+				profiledDispatches.push_back(shader);
+			}
+		}
+
+		// The barrier the weight-gradient kernels since the last one skipped, if any: for the kernels and transfers after it
+		void FlushDeferredBarrier()
+		{
+			if (!barrierPending)
+				return;
+
+			VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+			barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+
+			vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
+				0, nullptr, 0, nullptr);
+
+			deferredReads.clear();
+			barrierPending = false;
+		}
+
 		void Barrier(VkPipelineStageFlags sourceStage, VkAccessFlags sourceAccess)
 		{
 			VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -458,6 +565,9 @@ namespace gpugrad
 		// to step, so it is only copied to the GPU when it changes.
 		void RecordGradientReduce()
 		{
+			// The partials must be complete, and the weight-gradient kernels done reading, before the table upload
+			FlushDeferredBarrier();
+
 			std::vector<uint32_t> groups;
 
 			for (size_t job = 0; job < pendingReduces.size(); job++)
@@ -544,6 +654,12 @@ namespace gpugrad
 
 		bool profiling = false;
 		size_t numDispatches = 0;
+
+		// Weight-gradient kernels recorded since the last barrier (DispatchWeightGradient()): what they read, and whether
+		// there are any
+		std::vector<GpuRange> deferredReads;
+		bool barrierPending = false;
+		bool fullBarriers = false;
 
 		struct GradientReduce
 		{

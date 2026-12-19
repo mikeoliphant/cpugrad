@@ -11,6 +11,18 @@ namespace gpugrad
 {
 	class GpuTrainingContext;
 
+	// A range of arena words, [begin, end). An empty range overlaps nothing.
+	struct GpuRange
+	{
+		uint32_t begin = 0;
+		uint32_t end = 0;
+
+		bool Overlaps(const GpuRange& other) const
+		{
+			return (begin < other.end) && (other.begin < end);
+		}
+	};
+
 	// A range of columns of a GPU buffer, covering every window of the batch. Element (window, col, channel) is at
 	// offset + window * windowStride + col * Channels + channel in the context's arena: cpugrad's ChannelBuffer layout,
 	// one window after another. Like ChannelRowSpan, but it only describes memory; it doesn't own any.
