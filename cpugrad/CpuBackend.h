@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // The CPU backend, for models written once against a backend: cpugrad's own modules and spans. A model takes the

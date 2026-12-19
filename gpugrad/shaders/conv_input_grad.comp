@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Conv1D input gradient (Dense is the K = 1 case): dInput[u] (+)= sum over k of W[k]^T dOutput[u - k * D], plus (with
 // ADD) an addend in the last addCols columns.
 // One thread per input column, gathering from the output columns that read it, so no two threads write the same place.

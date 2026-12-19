@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // A complex FFT of size M (a power of 2, at most MAX_FFT_M) in shared memory, by one workgroup: radix-2 Stockham, so
 // the result is in natural order. The twiddle factors come from a table in the arena: TABLE_N complex values
 // exp(-2 pi i j / TABLE_N), computed in double on the CPU and rounded once, which keeps float FFT error low.

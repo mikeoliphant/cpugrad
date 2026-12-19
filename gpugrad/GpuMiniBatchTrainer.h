@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // cpugrad's MiniBatchTrainerT on the GPU: each step runs every window of the mini-batch at once, on training data kept

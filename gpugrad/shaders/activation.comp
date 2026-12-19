@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Activations, element by element (so in place is fine), with the same math as cpugrad's Activation.h:
 //   forward:              c = f(a)
 //   backward:             c = b * f'(a), a = the forward input

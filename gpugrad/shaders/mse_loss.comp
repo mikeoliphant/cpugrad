@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // The MSE loss gradient of each window, one channel: dOut[t] = scale * (out[t] - target[t]), as cpugrad's MSELossT
 // (with scale = 2 * its scale factor / the number of samples). The target is in the data buffer, at the window's offset
 // (from the arena's table of uints) plus targetShift. Windows from numActive on, which pad a short mini-batch, get zero.

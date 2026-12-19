@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+# SPDX-License-Identifier: MIT
+
 cmake_minimum_required(VERSION 3.19)
 
 set(CMAKE_CXX_STANDARD 20)

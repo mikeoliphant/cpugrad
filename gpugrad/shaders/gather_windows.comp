@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Each window's input from the data buffer: dst[window][t] = data[offsets[window] + t], one channel. The windows' data
 // offsets are a table of uints in the arena.
 

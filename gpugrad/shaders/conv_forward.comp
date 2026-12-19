@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Conv1D forward (Dense is the K = 1 case): output[t] (+)= sum over k of W[k] input[t + k * D], plus the bias, plus
 // (with ADD) an addend in the last addCols columns.
 // Weights are [k][out][in], then the bias [out].

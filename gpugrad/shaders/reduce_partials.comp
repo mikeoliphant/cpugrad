@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Adds the weight gradients' partial sums to the gradients, for every module of a submit at once:
 // grads[j] += sum over p of partials[p][j], one thread per gradient. A table in the arena gives each workgroup its job
 // (a module's gradients) and its first gradient, then each job's partials, numPartials, count and gradients. The

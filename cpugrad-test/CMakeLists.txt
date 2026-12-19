@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+# SPDX-License-Identifier: MIT
+
 add_executable(cpugrad-test Test.cpp Torch.h Tests.h)
 
 find_package(Torch QUIET)

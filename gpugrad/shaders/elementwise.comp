@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Span operations: dst = 0, dst = src, dst += src, dst *= scale, or dst = src after "front" zeroed columns (src has
 // front fewer columns than dst)
 

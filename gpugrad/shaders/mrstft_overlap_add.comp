@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Adds mrstft_frame.comp's frame gradients, for every resolution, to each window's output gradient: one thread per
 // output sample, gathering from every frame that covers it, at its own position and at any reflection of it in the
 // padding (so no two threads write the same place).

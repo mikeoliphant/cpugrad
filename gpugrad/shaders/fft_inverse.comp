@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Inverse real FFTs of size N, one frame per workgroup, like AudioDsp's RealFFT::Inverse(): N / 2 + 1 complex bins
 // (interleaved re, im; the imaginary parts of DC and Nyquist are ignored) to N samples, unscaled (N times the true
 // inverse). The reverse of fft_forward.comp: Z[k] = (X[k] + conj(X[M - k])) + i W^-k (X[k] - conj(X[M - k])), then

@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Real FFTs of size N, one frame per workgroup, like AudioDsp's RealFFT::Forward(): N samples to N / 2 + 1 complex
 // bins (interleaved re, im), unscaled. Done as a complex FFT of size N / 2 of the samples in pairs, then the standard
 // split into the real transform.

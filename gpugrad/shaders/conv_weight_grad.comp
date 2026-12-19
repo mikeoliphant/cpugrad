@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Conv1D weight gradients (Dense is the K = 1 case), for one tap (gl_WorkGroupID.z = k) over one chunk of one window:
 // sum over t of dOutput[t] (x) input[t + k * D], and for tap 0 the bias gradient, sum over t of dOutput[t].
 //

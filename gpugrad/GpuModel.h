@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // Base class of GPU modules: cpugrad's BackpropModelT interface, on GPU spans. Forward() and Backward() record

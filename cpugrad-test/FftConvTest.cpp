@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Checks FftConv1DBackpropT against Conv1DBackpropT (output, weight gradients and input gradients), and times both.
 // Also checks ImpulseResponseBackpropT against a direct calculation. Returns 1 if they differ by more than rounding.
 

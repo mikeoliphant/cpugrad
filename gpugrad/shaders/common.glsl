@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // Shared by the gpugrad kernels. All memory is one storage buffer ("arena"), addressed by float offsets in push
 // constants. A span's element (window, col, channel) is at offset + window * windowStride + col * channels + channel.
 // Kernels that work per sample run one thread per column, with gl_WorkGroupID.y = window.

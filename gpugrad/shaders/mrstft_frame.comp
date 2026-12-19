@@ -1,5 +1,8 @@
 #version 460
 
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 // One resolution of cpugrad's MultiResolutionStftLossT (log-magnitude part, the floor included; no spectral
 // convergence), one frame of one window per workgroup: from the output and the target to the frame's gradient.
 //

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // The kernels' SPIR-V, built into the program. The .spv.inc files are made from shaders/*.comp by the build (glslc's

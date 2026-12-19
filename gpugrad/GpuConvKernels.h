@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Mike Oliphant <oliphant@nostatic.org>
+// SPDX-License-Identifier: MIT
+
 #pragma once
 
 // Recording the convolution kernels, shared by GpuConv1DT and GpuDenseT (a Dense is a convolution with one tap).
