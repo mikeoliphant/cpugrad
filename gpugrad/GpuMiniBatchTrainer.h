@@ -29,11 +29,12 @@ namespace gpugrad
 	public:
 		// numWindows is the trainer's mini-batch size, and windowSamples the input samples of a training window (the
 		// training size plus the receptive field). modelFloatsPerWindow is the device memory the model's buffers need,
-		// per window.
-		GpuMiniBatchTrainerT(std::unique_ptr<ModelType> model, size_t numWindows, size_t windowSamples, size_t modelFloatsPerWindow) :
+		// per window. discreteOnly: use only a discrete GPU (see GpuDevice).
+		GpuMiniBatchTrainerT(std::unique_ptr<ModelType> model, size_t numWindows, size_t windowSamples, size_t modelFloatsPerWindow, bool discreteOnly = false) :
 			model(std::move(model)),
 			numWindows(numWindows),
 			windowSamples(windowSamples),
+			device(false, discreteOnly),
 			context(device, numWindows, 2 * this->model->GetNumWeights(),
 				((modelFloatsPerWindow + OwnFloatsPerWindow(windowSamples)) * numWindows) + MaxWeightGradientFloats(numWindows, windowSamples, this->model->GetNumWeights()) +
 				GpuMrStftLoss::ArenaFloats(numWindows, windowSamples - this->model->GetReceptiveField()))

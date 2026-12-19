@@ -33,7 +33,9 @@ namespace gpugrad
 	class GpuDevice
 	{
 	public:
-		explicit GpuDevice(bool enableValidation = false)
+		// discreteOnly: throw if there's no discrete GPU, rather than using another device (such as an integrated GPU,
+		// which shares the CPU's memory bandwidth and so trains no faster than it)
+		explicit GpuDevice(bool enableValidation = false, bool discreteOnly = false)
 		{
 			CheckLoader();
 
@@ -68,21 +70,31 @@ namespace gpugrad
 				instanceInfo.ppEnabledLayerNames = &validationLayer;
 			}
 
-			GPU_CHECK(vkCreateInstance(&instanceInfo, nullptr, &instance));
+			const VkResult instanceResult = vkCreateInstance(&instanceInfo, nullptr, &instance);
 
-			PickPhysicalDevice();
+			if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER)
+				throw std::runtime_error("no Vulkan 1.2 driver found: install or update the GPU's driver");
 
-			CreateDevice();
+			GPU_CHECK(instanceResult);
+
+			// A caller may carry on without the GPU (on the CPU), so don't leave what was made behind
+			try
+			{
+				PickPhysicalDevice(discreteOnly);
+
+				CreateDevice();
+			}
+			catch (...)
+			{
+				Destroy();
+
+				throw;
+			}
 		}
 
 		~GpuDevice()
 		{
-			vkDeviceWaitIdle(device);
-
-			vkDestroyFence(device, fence, nullptr);
-			vkDestroyCommandPool(device, commandPool, nullptr);
-			vkDestroyDevice(device, nullptr);
-			vkDestroyInstance(instance, nullptr);
+			Destroy();
 		}
 
 		GpuDevice(const GpuDevice&) = delete;
@@ -178,6 +190,21 @@ namespace gpugrad
 		}
 
 	private:
+		// Destroys what exists (all of it, or what a failed constructor made)
+		void Destroy()
+		{
+			if (device != VK_NULL_HANDLE)
+			{
+				vkDeviceWaitIdle(device);
+
+				vkDestroyFence(device, fence, nullptr);
+				vkDestroyCommandPool(device, commandPool, nullptr);
+				vkDestroyDevice(device, nullptr);
+			}
+
+			vkDestroyInstance(instance, nullptr);
+		}
+
 		// The Vulkan loader is delay-loaded on Windows (see CMakeLists.txt): check that it's there before the first
 		// call, which would otherwise end the program
 		static void CheckLoader()
@@ -222,7 +249,7 @@ namespace gpugrad
 			return false;
 		}
 
-		void PickPhysicalDevice()
+		void PickPhysicalDevice(bool discreteOnly)
 		{
 			uint32_t count = 0;
 			GPU_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
@@ -234,7 +261,7 @@ namespace gpugrad
 			GPU_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
 
 			// Prefer a discrete GPU
-			physicalDevice = devices[0];
+			physicalDevice = VK_NULL_HANDLE;
 
 			for (VkPhysicalDevice candidate : devices)
 			{
@@ -247,6 +274,19 @@ namespace gpugrad
 
 					break;
 				}
+			}
+
+			if (physicalDevice == VK_NULL_HANDLE)
+			{
+				if (discreteOnly)
+				{
+					VkPhysicalDeviceProperties props;
+					vkGetPhysicalDeviceProperties(devices[0], &props);
+
+					throw std::runtime_error(std::string("no discrete GPU found (only ") + props.deviceName + ")");
+				}
+
+				physicalDevice = devices[0];
 			}
 
 			VkPhysicalDeviceSubgroupProperties subgroupProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
