@@ -6,9 +6,10 @@
 // The Vulkan API, and loading it. A program built with gpugrad must start (and train on the CPU) on a machine without
 // a Vulkan loader, so the loader isn't needed until the GPU is first used:
 //   - Windows: vulkan-1.dll is delay-loaded (see CMakeLists.txt), and LoadVulkan() checks that it's there.
-//   - Linux: libvulkan.so.1 isn't linked. gpugrad's Vulkan functions are pointers of the same names in the gpugrad
-//     namespace, which LoadVulkan() fills from the library, so gpugrad's code calls them as usual.
-//   - macOS: the loader is linked normally (untested platform).
+//   - Linux and macOS: nothing Vulkan is linked. gpugrad's Vulkan functions are pointers of the same names in the
+//     gpugrad namespace, which LoadVulkan() fills from the first library that opens and has them all, so gpugrad's code
+//     calls them as usual. Linux: the loader, libvulkan.so.1. macOS: a MoltenVK shipped next to the program (it needs no
+//     loader), then an installed loader (LunarG's SDK, or Homebrew's), then an installed MoltenVK.
 
 #include <vulkan/vulkan.h>
 
@@ -18,13 +19,20 @@
 #include <stdexcept>
 #include <string>
 
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <dlfcn.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <vector>
 
 #define GPUGRAD_VULKAN_RUNTIME_LOADED
 #endif
 
-// Every Vulkan function gpugrad calls. On Linux, a call to one that isn't listed here fails to link.
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+// Every Vulkan function gpugrad calls. On Linux and macOS, a call to one that isn't listed here fails to link.
 #define GPUGRAD_VULKAN_FUNCTIONS(X) \
 	X(vkAllocateCommandBuffers) \
 	X(vkAllocateDescriptorSets) \
@@ -90,18 +98,51 @@ namespace gpugrad
 	GPUGRAD_VULKAN_FUNCTIONS(GPUGRAD_DECLARE_VULKAN_FUNCTION)
 #undef GPUGRAD_DECLARE_VULKAN_FUNCTION
 
-	// Opens the loader and fills the function pointers. Returns an error message, or an empty string.
-	inline std::string OpenVulkanLoader()
+#if defined(__APPLE__)
+	// The folder the program is in, with a trailing slash (empty if it can't be found)
+	inline std::string ExecutableFolder()
 	{
-		void* library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
+		char path[PATH_MAX];
+		uint32_t size = sizeof(path);
+
+		if (_NSGetExecutablePath(path, &size) != 0)
+			return std::string();
+
+		char resolved[PATH_MAX];
+
+		if (realpath(path, resolved) == nullptr)
+			return std::string();
+
+		std::string folder(resolved);
+
+		return folder.substr(0, folder.rfind('/') + 1);
+	}
+#endif
+
+	// The libraries to try, best first. GPUGRAD_VULKAN_LIBRARY (a path or a library name) replaces them, to use a
+	// particular driver or loader.
+	inline std::vector<std::string> VulkanLibraryCandidates()
+	{
+		if (const char* library = getenv("GPUGRAD_VULKAN_LIBRARY"))
+			return { library };
+
+#if defined(__APPLE__)
+		return { ExecutableFolder() + "libMoltenVK.dylib", "libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib",
+			"libMoltenVK.dylib", "/usr/local/lib/libMoltenVK.dylib", "/opt/homebrew/lib/libMoltenVK.dylib" };
+#else
+		return { "libvulkan.so.1", "libvulkan.so" };
+#endif
+	}
+
+	// Opens a library and fills the function pointers from it (all of them are exported by name, as linking would use
+	// them). Returns an error message, or an empty string.
+	inline std::string OpenVulkanLibrary(const std::string& path)
+	{
+		void* library = dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
 
 		if (library == nullptr)
-			library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
+			return "not found";
 
-		if (library == nullptr)
-			return "no Vulkan driver found (libvulkan.so.1 is missing): install the Vulkan loader (the libvulkan1 or vulkan-loader package)";
-
-		// The loader exports every core function (the ones linking would use), so they're all looked up by name
 		std::string missing;
 
 #define GPUGRAD_LOAD_VULKAN_FUNCTION(name) \
@@ -114,9 +155,42 @@ namespace gpugrad
 #undef GPUGRAD_LOAD_VULKAN_FUNCTION
 
 		if (!missing.empty())
-			return "the Vulkan loader (libvulkan.so.1) is too old (it has no " + missing + "): update it";
+		{
+			dlclose(library);
 
+			return "too old (it has no " + missing + ")";
+		}
+
+		// Kept open for the life of the program
 		return std::string();
+	}
+
+	// Opens the first library that works. Returns an error message, or an empty string.
+	inline std::string OpenVulkanLoader()
+	{
+#if defined(__APPLE__)
+		// MoltenVK compiles shaders with Metal's fast math by default, which can change results (the self-check would
+		// catch that, and train on the CPU). Read when MoltenVK starts; a value already set is kept.
+		setenv("MVK_CONFIG_FAST_MATH_ENABLED", "0", 0);
+#endif
+
+		std::string tried;
+
+		for (const std::string& path : VulkanLibraryCandidates())
+		{
+			const std::string error = OpenVulkanLibrary(path);
+
+			if (error.empty())
+				return std::string();
+
+			tried += (tried.empty() ? "" : ", ") + path + ": " + error;
+		}
+
+#if defined(__APPLE__)
+		return "no Vulkan driver found (" + tried + ")";
+#else
+		return "no Vulkan driver found (" + tried + "): install the Vulkan loader (the libvulkan1 or vulkan-loader package)";
+#endif
 	}
 #endif
 

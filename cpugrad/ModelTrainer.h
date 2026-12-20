@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 #include <functional>
@@ -13,6 +14,7 @@
 #include <atomic>
 #include <optional>
 #include <random>
+#include <stdexcept>
 
 #include "BatchBuffer.h"
 #include "Platform.h"
@@ -67,6 +69,45 @@ namespace cpugrad
 
 	template <typename T, typename ModelType>
 	class TrainerWorkerT;
+
+	// A mini-batch trainer that can't be used: thrown by ModelTrainerT::TrainModel() when it fails to start or to match
+	// the CPU, and falling back to the CPU workers wasn't allowed (see ModelTrainerT::SetMiniBatchTrainer())
+	class MiniBatchTrainerError : public std::runtime_error
+	{
+		public:
+			using std::runtime_error::runtime_error;
+	};
+
+	// One mini-batch's weight gradients from a mini-batch trainer, compared with the CPU workers', in two parts: the model,
+	// with an MSE loss (anything else wrong shows up here), then the training loss (its own kernels). Each difference is
+	// the RMS of the gradients' differences over the RMS of the CPU's gradients (infinite if not all finite).
+	struct MiniBatchCheck
+	{
+		// Float GPU kernels typically differ by 1e-7 to 2e-5 (more at activation kinks); a wrong kernel by 1e-2 or more. A
+		// training loss can differ more without being wrong: MR-STFT's log-magnitude gradient is sensitive in quiet
+		// frequency bins (up to ~5e-4 seen on an RX 6700).
+		static constexpr double MaxModelDifference = 1e-3;
+		static constexpr double MaxLossDifference = 1e-2;
+
+		double ModelDifference = 0;
+		double LossDifference = 0;
+		double MiniBatchTrainerMs = 0;	// the training loss's mini-batch
+		double WorkersMs = 0;
+
+		bool Passed() const
+		{
+			return (ModelDifference <= MaxModelDifference) && (LossDifference <= MaxLossDifference);
+		}
+
+		// Why it didn't pass
+		std::string Problem() const
+		{
+			if (ModelDifference > MaxModelDifference)
+				return std::format("its gradients don't match the CPU's (they differ by {:.2g}, relative)", ModelDifference);
+
+			return std::format("its training loss's gradients don't match the CPU's (they differ by {:.2g}, relative)", LossDifference);
+		}
+	};
 
 	// Trains whole mini-batches in place of the CPU workers, on another device (such as a GPU). Its model must register
 	// the same weight blocks as the trainer's, in the same order.
@@ -146,13 +187,46 @@ namespace cpugrad
 			}
 
 			// Train mini-batches with this instead of the CPU workers, which still do validation. Null for the CPU workers.
-			void SetMiniBatchTrainer(std::unique_ptr<MiniBatchTrainerT<T>> trainer)
+			// TrainModel() first checks it against the CPU workers on one mini-batch. If that fails (or the trainer
+			// throws std::exception while starting), it trains on the CPU workers instead with fallBackToWorkers (saying
+			// so), and otherwise throws MiniBatchTrainerError.
+			void SetMiniBatchTrainer(std::unique_ptr<MiniBatchTrainerT<T>> trainer, bool fallBackToWorkers = false)
 			{
 				miniBatchTrainer = std::move(trainer);
+				miniBatchFallBack = fallBackToWorkers;
 
 				if (miniBatchTrainer)
 					miniBatchTrainer->SetLoss(lossSpec);
 			}
+
+			// What mini-batches train on: the mini-batch trainer's description, or the number of CPU threads
+			std::string GetTrainingDescription()
+			{
+				return miniBatchTrainer ? miniBatchTrainer->GetDescription() : std::format("{} threads", modelTrainerWorkers.size());
+			}
+
+			// Whether mini-batches train on a mini-batch trainer (false after falling back to the CPU workers)
+			bool HasMiniBatchTrainer() const
+			{
+				return miniBatchTrainer != nullptr;
+			}
+
+			// For testing a mini-batch trainer: random weights, then one mini-batch of the data compared with the CPU
+			// workers. Throws what the mini-batch trainer throws.
+			MiniBatchCheck CheckMiniBatchTrainer(const T* input, const T* target, size_t numSamples)
+			{
+				if (!miniBatchTrainer)
+					throw std::logic_error("There's no mini-batch trainer to check");
+
+				modelBackprop->RandomizeWeights(rand);
+
+				TrainingData trainingData(numSamples, trainingSize, modelBackprop->GetReceptiveField());
+
+				miniBatchTrainer->SetTrainingData(input, target, numSamples, trainingData.Batches());
+
+				return CompareMiniBatchTrainer(input, target, trainingData.Batches());
+			}
+
 
 			const LossSpec& GetLossSpec() const
 			{
@@ -253,14 +327,12 @@ namespace cpugrad
 				TrainingData trainingData(trainingSamples, trainingSize, receptiveField);
 
 				if (miniBatchTrainer)
-					miniBatchTrainer->SetTrainingData(input, target, trainingSamples, trainingData.Batches());
+					StartMiniBatchTrainer(input, target, trainingSamples, trainingData.Batches());
 
 				size_t totBatches = trainingData.Batches().size();
 				size_t numMiniBatches = (size_t)std::ceil((float)totBatches / (float)miniBatchSize);
 
-				const std::string trainingOn = miniBatchTrainer ? miniBatchTrainer->GetDescription() : std::format("{} threads", modelTrainerWorkers.size());
-
-				std::cout << "Training " << trainingData.Batches().size() << " batches of size " << trainingSize << " (+" << receptiveField << ") using " << trainingOn << std::endl;
+				std::cout << "Training " << trainingData.Batches().size() << " batches of size " << trainingSize << " (+" << receptiveField << ") using " << GetTrainingDescription() << std::endl;
 
 				std::vector<T> verifyOutput(verifySamples);
 
@@ -382,31 +454,17 @@ namespace cpugrad
 							continue;
 						}
 
-						for (auto& worker : modelTrainerWorkers)
-						{
-							worker->Reset();
-						}
+						auto first = trainingData.Batches().begin() + currentBatchNum;
 
-						for (size_t w = 1; w < modelTrainerWorkers.size(); w++)
-						{
-							modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
-						}
+						const std::vector<TrainingDataBatch> miniBatch(first, first + thisMiniBatchSize);
 
-						for (size_t b = 0; b < thisMiniBatchSize; b++, currentBatchNum++)
-						{
-							modelTrainerWorkers[b % modelTrainerWorkers.size()]->AddBatch(trainingData.Batches()[currentBatchNum]);
-						}
+						currentBatchNum += thisMiniBatchSize;
 
 						auto trainStart = Clock::now();
 
-						workerPool.Run([&](Worker& worker, size_t) { worker.TrainBatches(input, target, lossScale); });
+						TrainMiniBatchOnWorkers(workerPool, miniBatch, input, target, lossScale);
 
 						trainDuration += (Clock::now() - trainStart);
-
-						for (size_t w = 1; w < std::min(modelTrainerWorkers.size(), thisMiniBatchSize); w++)
-						{
-							modelTrainerWorkers[w]->AddDWeightsTo(mainWorker->GetOptimizer());
-						}
 
 						mainWorker->GetOptimizer().ApplyGradients(1.0f);
 						mainWorker->GetOptimizer().ResetGradients();
@@ -542,6 +600,167 @@ namespace cpugrad
 				bool Overlapped = false;	// validated while the next epoch trained, so Verify isn't part of Epoch
 			};
 
+			// Forward, loss and backward for a mini-batch on the CPU workers (a batch each, in turn), adding up the weight
+			// gradients in the main worker's optimizer
+			void TrainMiniBatchOnWorkers(WorkerPoolT<Worker>& workerPool, const std::vector<TrainingDataBatch>& miniBatch, const T* input, const T* target, double lossScale)
+			{
+				for (auto& worker : modelTrainerWorkers)
+				{
+					worker->Reset();
+				}
+
+				for (size_t w = 1; w < modelTrainerWorkers.size(); w++)
+				{
+					modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
+				}
+
+				for (size_t b = 0; b < miniBatch.size(); b++)
+				{
+					modelTrainerWorkers[b % modelTrainerWorkers.size()]->AddBatch(miniBatch[b]);
+				}
+
+				workerPool.Run([&](Worker& worker, size_t) { worker.TrainBatches(input, target, lossScale); });
+
+				for (size_t w = 1; w < std::min(modelTrainerWorkers.size(), miniBatch.size()); w++)
+				{
+					modelTrainerWorkers[w]->AddDWeightsTo(mainWorker->GetOptimizer());
+				}
+			}
+
+			// Gives the mini-batch trainer the training data and checks it (see SetMiniBatchTrainer()). On a failure,
+			// either drops it (training on the CPU workers) or throws MiniBatchTrainerError.
+			void StartMiniBatchTrainer(const T* input, const T* target, size_t numSamples, const std::vector<TrainingDataBatch>& batches)
+			{
+				std::string problem;
+
+				try
+				{
+					miniBatchTrainer->SetTrainingData(input, target, numSamples, batches);
+
+					const MiniBatchCheck check = CompareMiniBatchTrainer(input, target, batches);
+
+					if (check.Passed())
+					{
+						std::cout << std::format("Checked {} against the CPU: gradients differ by {:.2g} with MSE, {:.2g} with the training loss (relative)",
+							miniBatchTrainer->GetDescription(), check.ModelDifference, check.LossDifference) << std::endl;
+					}
+					else
+					{
+						problem = check.Problem();
+					}
+				}
+				catch (const std::exception& e)
+				{
+					problem = e.what();
+				}
+
+				if (problem.empty())
+					return;
+
+				const std::string description = miniBatchTrainer->GetDescription();
+
+				if (!miniBatchFallBack)
+					throw MiniBatchTrainerError(description + ": " + problem);
+
+				std::cout << "Not training on " << description << ": " << problem << ". Training on the CPU instead." << std::endl;
+
+				miniBatchTrainer.reset();
+			}
+
+			// One mini-batch (the last of batches, whose data is at the end of the mini-batch trainer's buffers) on the
+			// mini-batch trainer and on the CPU workers, at the current weights, with an MSE loss and then the training
+			// loss. Leaves the weights and the optimizer as they were (with no gradients). The mini-batch trainer must
+			// have the training data.
+			MiniBatchCheck CompareMiniBatchTrainer(const T* input, const T* target, const std::vector<TrainingDataBatch>& batches)
+			{
+				const size_t count = std::min(miniBatchSize, batches.size());
+				const std::vector<TrainingDataBatch> miniBatch(batches.end() - count, batches.end());
+				const double lossScale = 1.0 / (double)count;
+
+				MiniBatchCheck check;
+
+				const LossSpec trainingLoss = lossSpec;
+
+				SetLoss(LossSpec{ LossTerm{ "mse", 1.0, {} } });
+
+				check.ModelDifference = CompareGradients(miniBatch, input, target, lossScale, check);
+
+				SetLoss(trainingLoss);
+
+				check.LossDifference = CompareGradients(miniBatch, input, target, lossScale, check);
+
+				// For testing the fallback: CPUGRAD_FAIL_MINI_BATCH_CHECK=1 fails every check
+				if (const char* fail = std::getenv("CPUGRAD_FAIL_MINI_BATCH_CHECK"))
+				{
+					if (std::atoi(fail) != 0)
+						check.ModelDifference = std::numeric_limits<double>::infinity();
+				}
+
+				return check;
+			}
+
+			// The mini-batch's gradients on the mini-batch trainer and on the CPU workers, with the current loss: their
+			// difference (see MiniBatchCheck), with the times put in check
+			double CompareGradients(const std::vector<TrainingDataBatch>& miniBatch, const T* input, const T* target, double lossScale, MiniBatchCheck& check)
+			{
+				AdamOptimizerT<T>& optimizer = mainWorker->GetOptimizer();
+
+				auto gradients = [&]()
+				{
+					std::vector<T> all;
+
+					for (auto& block : optimizer.GetWeightGrads())
+						all.insert(all.end(), block.GetDWeights(), block.GetDWeights() + block.GetNumWeights());
+
+					return all;
+				};
+
+				auto millisecondsSince = [](Clock::time_point start) { return std::chrono::duration<double, std::milli>(Clock::now() - start).count(); };
+
+				optimizer.ResetGradients();
+
+				Clock::time_point start = Clock::now();
+
+				miniBatchTrainer->TrainMiniBatch(miniBatch, input, target, lossScale, optimizer);
+
+				check.MiniBatchTrainerMs = millisecondsSince(start);
+
+				const std::vector<T> trainerGradients = gradients();
+
+				{
+					WorkerPoolT<Worker> workerPool(modelTrainerWorkers);
+
+					start = Clock::now();
+
+					TrainMiniBatchOnWorkers(workerPool, miniBatch, input, target, lossScale);
+
+					check.WorkersMs = millisecondsSince(start);
+				}
+
+				const std::vector<T> workerGradients = gradients();
+
+				optimizer.ResetGradients();
+
+				double squaredDifferences = 0;
+				double squaredGradients = 0;
+				bool finite = true;
+
+				for (size_t i = 0; i < workerGradients.size(); i++)
+				{
+					const double difference = (double)trainerGradients[i] - (double)workerGradients[i];
+
+					finite = finite && std::isfinite(trainerGradients[i]);
+
+					squaredDifferences += difference * difference;
+					squaredGradients += (double)workerGradients[i] * (double)workerGradients[i];
+				}
+
+				if (!finite)
+					return std::numeric_limits<double>::infinity();
+
+				return std::sqrt(squaredDifferences / std::max(squaredGradients, std::numeric_limits<double>::min()));
+			}
+
 			// Prints an epoch's line (and for the first, its times), and keeps its weights (from weightsModel, which has
 			// them) if it's the best so far. verifyOutput is the model's output on the validation data. Returns false if
 			// the epoch callback says to stop.
@@ -627,6 +846,7 @@ namespace cpugrad
 			std::mt19937 rand;
 			std::vector<std::unique_ptr<Worker>> modelTrainerWorkers;
 			std::unique_ptr<MiniBatchTrainerT<T>> miniBatchTrainer;	// null: the workers train
+			bool miniBatchFallBack = false;	// on a failed start or check, train on the workers instead
 			Worker* mainWorker;
 			ModelType* modelBackprop;
 			LossSpec lossSpec;

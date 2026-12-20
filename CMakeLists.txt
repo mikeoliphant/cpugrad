@@ -44,18 +44,16 @@ source_group(cpugrad FILES ${SOURCES})
 # program). AUTO builds it when the SDK is found (on Windows, with the VULKAN_SDK environment variable set); ON makes a
 # missing SDK an error. Whether it was built: if (TARGET gpugrad).
 #
-# macOS (untested, so AUTO leaves it off there: use ON): Vulkan runs on MoltenVK, from LunarG's macOS Vulkan SDK.
-# Before configuring, run the SDK's setup-env.sh (it sets VULKAN_SDK and puts glslc on the path). The program finds
-# MoltenVK at run time through the loader: install the SDK's system-global files, or run setup-env.sh in the shell
-# that runs it.
+# macOS: Vulkan runs on MoltenVK, from LunarG's macOS Vulkan SDK. Before configuring, run the SDK's setup-env.sh (it
+# sets VULKAN_SDK and puts glslc on the path). At run time the program uses libMoltenVK.dylib from its own folder if it's
+# there (copy it from the SDK's lib folder to ship it), otherwise an installed Vulkan loader or MoltenVK (see
+# gpugrad/GpuVulkan.h).
 set(CPUGRAD_GPU AUTO CACHE STRING "Build gpugrad, the Vulkan GPU backend: AUTO (when the Vulkan SDK is found), ON or OFF")
 set_property(CACHE CPUGRAD_GPU PROPERTY STRINGS AUTO ON OFF)
 
 set(GPUGRAD_BUILD OFF)
 
-if ((CPUGRAD_GPU STREQUAL "AUTO") AND APPLE)
-	message(STATUS "cpugrad: the GPU backend is untested on macOS, so it's only built with -DCPUGRAD_GPU=ON")
-elseif (CPUGRAD_GPU STREQUAL "AUTO")
+if (CPUGRAD_GPU STREQUAL "AUTO")
 	find_package(Vulkan QUIET COMPONENTS glslc)
 
 	if (Vulkan_FOUND)
@@ -122,9 +120,8 @@ if (GPUGRAD_BUILD)
 
 	# The Vulkan loader is only needed when the GPU is first used, so a program built with gpugrad still starts (and
 	# trains on the CPU) on a machine without one: GpuDevice loads it first (LoadVulkan, in GpuVulkan.h), and throws if
-	# it's missing. Windows delay-loads it; Linux opens it at run time (dlopen), so it isn't linked at all. macOS still
-	# links it normally, so a macOS build needs it to start.
-	if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+	# it's missing. Windows delay-loads it; Linux and macOS open it at run time (dlopen), so it isn't linked at all.
+	if ((CMAKE_SYSTEM_NAME STREQUAL "Linux") OR APPLE)
 		target_include_directories(gpugrad INTERFACE ${Vulkan_INCLUDE_DIRS})
 		target_link_libraries(gpugrad INTERFACE ${CMAKE_DL_LIBS})
 	else()

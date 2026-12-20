@@ -9,6 +9,7 @@
 
 #include "Platform.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -36,9 +37,10 @@ namespace gpugrad
 	class GpuDevice
 	{
 	public:
-		// discreteOnly: throw if there's no discrete GPU, rather than using another device (such as an integrated GPU,
-		// which shares the CPU's memory bandwidth and so trains no faster than it)
-		explicit GpuDevice(bool enableValidation = false, bool discreteOnly = false)
+		// discreteOrAppleOnly: throw if there's no discrete GPU or Apple GPU, rather than using another device (such as
+		// a PC's integrated GPU, which shares the CPU's memory bandwidth and so trains no faster than it). Apple's GPUs
+		// are integrated too, but have much more memory bandwidth than the CPU cores can use.
+		explicit GpuDevice(bool enableValidation = false, bool discreteOrAppleOnly = false)
 		{
 			LoadVulkan();
 
@@ -53,9 +55,9 @@ namespace gpugrad
 
 			std::vector<const char*> instanceExtensions;
 
-#ifdef __APPLE__
-			// macOS has Vulkan only through MoltenVK (on Metal), a "portability" implementation, which the loader lists
-			// only when asked to
+#if defined(__APPLE__) && defined(VK_KHR_portability_enumeration)
+			// MoltenVK (Vulkan on Metal) is a "portability" implementation, which the loader lists only when asked to.
+			// (Newer Vulkan SDKs have deprecated portability, and may drop the extension.)
 			if (HasInstanceExtension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME))
 			{
 				instanceExtensions.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
@@ -83,7 +85,7 @@ namespace gpugrad
 			// A caller may carry on without the GPU (on the CPU), so don't leave what was made behind
 			try
 			{
-				PickPhysicalDevice(discreteOnly);
+				PickPhysicalDevice(discreteOrAppleOnly);
 
 				CreateDevice();
 			}
@@ -123,6 +125,14 @@ namespace gpugrad
 		}
 
 		double GetTimestampPeriodNs() const { return timestampPeriodNs; }
+
+		// Whether the queue can write timestamps (for GPU timing and profiling only: training doesn't need them)
+		bool HasTimestamps() const { return hasTimestamps; }
+
+		// The largest single allocation, in bytes. (Buffers are bound whole, and may be larger than the device's
+		// maxStorageBufferRange, which drivers such as lavapipe set far below what works: training's check against the
+		// CPU covers both ends of every buffer.)
+		VkDeviceSize GetMaxBufferBytes() const { return maxBufferBytes; }
 
 		DeviceBuffer CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties)
 		{
@@ -242,7 +252,9 @@ namespace gpugrad
 			return false;
 		}
 
-		void PickPhysicalDevice(bool discreteOnly)
+		static constexpr uint32_t AppleVendorId = 0x106B;
+
+		void PickPhysicalDevice(bool discreteOrAppleOnly)
 		{
 			uint32_t count = 0;
 			GPU_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
@@ -253,45 +265,61 @@ namespace gpugrad
 			std::vector<VkPhysicalDevice> devices(count);
 			GPU_CHECK(vkEnumeratePhysicalDevices(instance, &count, devices.data()));
 
-			// Prefer a discrete GPU
-			physicalDevice = VK_NULL_HANDLE;
-
-			for (VkPhysicalDevice candidate : devices)
+			// Prefer a discrete GPU, then an Apple GPU
+			auto rank = [](VkPhysicalDevice candidate)
 			{
 				VkPhysicalDeviceProperties props;
 				vkGetPhysicalDeviceProperties(candidate, &props);
 
 				if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU)
-				{
-					physicalDevice = candidate;
+					return 2;
 
-					break;
-				}
+				return (props.vendorID == AppleVendorId) ? 1 : 0;
+			};
+
+			physicalDevice = devices[0];
+
+			for (VkPhysicalDevice candidate : devices)
+			{
+				if (rank(candidate) > rank(physicalDevice))
+					physicalDevice = candidate;
 			}
 
-			if (physicalDevice == VK_NULL_HANDLE)
+			if (discreteOrAppleOnly && (rank(physicalDevice) == 0))
 			{
-				if (discreteOnly)
-				{
-					VkPhysicalDeviceProperties props;
-					vkGetPhysicalDeviceProperties(devices[0], &props);
+				VkPhysicalDeviceProperties props;
+				vkGetPhysicalDeviceProperties(physicalDevice, &props);
 
-					throw std::runtime_error(std::string("no discrete GPU found (only ") + props.deviceName + ")");
-				}
-
-				physicalDevice = devices[0];
+				throw std::runtime_error(std::string("no discrete GPU found (only ") + props.deviceName + ")");
 			}
 
 			VkPhysicalDeviceSubgroupProperties subgroupProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
 
+			VkPhysicalDeviceMaintenance3Properties maintenance3Props{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES };
+			maintenance3Props.pNext = &subgroupProps;
+
 			VkPhysicalDeviceProperties2 props2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
-			props2.pNext = &subgroupProps;
+			props2.pNext = &maintenance3Props;
 
 			vkGetPhysicalDeviceProperties2(physicalDevice, &props2);
 
+			const VkPhysicalDeviceLimits& limits = props2.properties.limits;
+
 			name = props2.properties.deviceName;
 			subgroupSize = subgroupProps.subgroupSize;
-			timestampPeriodNs = props2.properties.limits.timestampPeriod;
+			timestampPeriodNs = limits.timestampPeriod;
+			maxBufferBytes = maintenance3Props.maxMemoryAllocationSize;
+
+			// What the kernels use: workgroups of up to 256 threads (the FFT kernels), and two FFT buffers of
+			// (1024 + 1) complex floats in shared memory (shaders/fft.glsl)
+			const uint32_t neededThreads = 256;
+			const uint32_t neededSharedBytes = 2 * (1024 + 1) * 8;
+
+			if ((limits.maxComputeWorkGroupInvocations < neededThreads) || (limits.maxComputeWorkGroupSize[0] < neededThreads))
+				throw std::runtime_error("The device's compute workgroups are smaller than 256 threads");
+
+			if (limits.maxComputeSharedMemorySize < neededSharedBytes)
+				throw std::runtime_error("The device has less than " + std::to_string(neededSharedBytes) + " bytes of compute shared memory");
 
 			const VkSubgroupFeatureFlags needed = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
 
@@ -310,20 +338,25 @@ namespace gpugrad
 			std::vector<VkQueueFamilyProperties> families(count);
 			vkGetPhysicalDeviceQueueFamilyProperties(physicalDevice, &count, families.data());
 
+			// A compute queue, with timestamps if there is one
 			uint32_t queueFamily = UINT32_MAX;
 
 			for (uint32_t i = 0; i < count; i++)
 			{
-				if ((families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && (families[i].timestampValidBits > 0))
+				if (!(families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
+					continue;
+
+				const bool timestamps = (families[i].timestampValidBits > 0);
+
+				if ((queueFamily == UINT32_MAX) || (timestamps && !hasTimestamps))
 				{
 					queueFamily = i;
-
-					break;
+					hasTimestamps = timestamps;
 				}
 			}
 
 			if (queueFamily == UINT32_MAX)
-				throw std::runtime_error("No compute queue with timestamps");
+				throw std::runtime_error("No compute queue");
 
 			const float priority = 1.0f;
 
@@ -384,5 +417,7 @@ namespace gpugrad
 		std::string name;
 		uint32_t subgroupSize = 0;
 		double timestampPeriodNs = 1.0;
+		bool hasTimestamps = false;
+		VkDeviceSize maxBufferBytes = 0;
 	};
 }

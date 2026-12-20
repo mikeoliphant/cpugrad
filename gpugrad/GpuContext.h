@@ -62,6 +62,8 @@ namespace gpugrad
 		{
 			const VkDeviceSize bytes = (parameterCapacity + arenaCapacity) * sizeof(float);
 
+			CheckBufferSize(bytes, "training");
+
 			memory = device.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
@@ -76,11 +78,15 @@ namespace gpugrad
 
 			pipelines = std::make_unique<GpuPipelines>(device, memory, MaxPushConstants * (uint32_t)sizeof(uint32_t));
 
-			VkQueryPoolCreateInfo queryInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-			queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
-			queryInfo.queryCount = 2 + MaxProfiledDispatches;
+			// Timestamps are only for timing and profiling: without them, GPU times are 0
+			if (device.HasTimestamps())
+			{
+				VkQueryPoolCreateInfo queryInfo{ VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+				queryInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+				queryInfo.queryCount = 2 + MaxProfiledDispatches;
 
-			GPU_CHECK(vkCreateQueryPool(device.GetDevice(), &queryInfo, nullptr, &queryPool));
+				GPU_CHECK(vkCreateQueryPool(device.GetDevice(), &queryInfo, nullptr, &queryPool));
+			}
 
 			commandBuffer = device.AllocateCommandBuffer();
 		}
@@ -95,7 +101,8 @@ namespace gpugrad
 
 			device.FreeCommandBuffer(commandBuffer);
 
-			vkDestroyQueryPool(vkDevice, queryPool, nullptr);
+			if (queryPool != VK_NULL_HANDLE)
+				vkDestroyQueryPool(vkDevice, queryPool, nullptr);
 
 			device.DestroyBuffer(staging);
 			device.DestroyBuffer(memory);
@@ -220,6 +227,8 @@ namespace gpugrad
 				device.DestroyBuffer(data);
 			}
 
+			CheckBufferSize(numFloats * sizeof(float), "the training data");
+
 			data = device.CreateBuffer(numFloats * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
@@ -321,8 +330,11 @@ namespace gpugrad
 				parametersChanged = false;
 			}
 
-			vkCmdResetQueryPool(commandBuffer, queryPool, 0, 2 + MaxProfiledDispatches);
-			vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
+			if (queryPool != VK_NULL_HANDLE)
+			{
+				vkCmdResetQueryPool(commandBuffer, queryPool, 0, 2 + MaxProfiledDispatches);
+				vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queryPool, 0);
+			}
 
 			profiledDispatches.clear();
 
@@ -426,17 +438,21 @@ namespace gpugrad
 			vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 		}
 
-		// Runs what was recorded and waits. Returns the GPU time in microseconds.
+		// Runs what was recorded and waits. Returns the GPU time in microseconds (0 without timestamps).
 		double Submit()
 		{
 			if (!pendingReduces.empty())
 				RecordGradientReduce();
 
-			vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
+			if (queryPool != VK_NULL_HANDLE)
+				vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queryPool, 1);
 
 			GPU_CHECK(vkEndCommandBuffer(commandBuffer));
 
 			device.SubmitAndWait(commandBuffer);
+
+			if (queryPool == VK_NULL_HANDLE)
+				return 0;
 
 			const uint32_t numQueries = 2 + (uint32_t)profiledDispatches.size();
 
@@ -468,9 +484,10 @@ namespace gpugrad
 			size_t count = 0;
 		};
 
+		// Needs timestamps: without them, there's no profiling
 		void SetProfiling(bool enable)
 		{
-			profiling = enable;
+			profiling = enable && (queryPool != VK_NULL_HANDLE);
 		}
 
 		const std::map<std::string, KernelTime>& GetKernelTimes() const
@@ -493,6 +510,16 @@ namespace gpugrad
 		static constexpr uint32_t MaxProfiledDispatches = 4096;
 
 	private:
+		// Throws if a buffer is larger than the device can allocate
+		void CheckBufferSize(VkDeviceSize bytes, const char* what) const
+		{
+			if (bytes > device.GetMaxBufferBytes())
+			{
+				throw std::runtime_error(std::string("the GPU's buffers are limited to ") + std::to_string(device.GetMaxBufferBytes() >> 20) + " MB, and " + what + " needs " +
+					std::to_string(bytes >> 20) + " MB");
+			}
+		}
+
 		double ToMicroseconds(uint64_t ticks) const
 		{
 			return (double)ticks * device.GetTimestampPeriodNs() / 1000.0;
