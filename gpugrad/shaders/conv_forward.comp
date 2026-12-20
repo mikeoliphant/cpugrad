@@ -5,7 +5,9 @@
 
 // Conv1D forward (Dense is the K = 1 case): output[t] (+)= sum over k of W[k] input[t + k * D], plus the bias, plus
 // (with ADD) an addend in the last addCols columns, plus (with MIX_IN channels) a Dense of a second input, mix[t]
-// (Conv1DForwardMixIn() in the backends).
+// (Conv1DForwardMixIn() in the backends). With ACTIVATION, the activation is then applied to the result, and (with
+// TAIL) the result's last tailCols columns are also added to the tail span, as activation.comp does
+// (Conv1DForwardMixInActivation()).
 // Weights are [k][in][out], then the bias [out].
 
 #include "common.glsl"
@@ -19,6 +21,8 @@ layout(constant_id = 5) const bool ACCUMULATE = false;	// add to the output (Con
 layout(constant_id = 6) const bool ADD = false;			// add the addend
 layout(constant_id = 7) const uint MIX_IN = 0;			// the mixed-in input's channels (0: none)
 layout(constant_id = 8) const bool MIX_BIAS = false;		// whether the mix-in's Dense has a bias
+layout(constant_id = 9) const uint ACTIVATION = 0;		// 0 none, 1 LeakyReLU (ConvActivation in GpuConvKernels.h)
+layout(constant_id = 10) const bool TAIL = false;		// add the activated output's last columns to the tail span
 
 layout(push_constant) uniform Push
 {
@@ -34,6 +38,9 @@ layout(push_constant) uniform Push
 	uint mixOffset;		// the mixed-in input, one column per output column
 	uint mixStride;
 	uint mixWeights;	// the mix-in's weights, [in][out], then its bias [out]
+	uint tailOffset;
+	uint tailStride;
+	uint tailCols;		// the tail span's columns: added to from the output's last ones
 } p;
 
 void main()
@@ -109,6 +116,34 @@ void main()
 		}
 	}
 
+	// The same math as activation.comp's
+	if (ACTIVATION == 1)
+	{
+		for (uint o = 0; o < OUT; o++)
+			sums[o] = (sums[o] < 0.0) ? (sums[o] * 0.01) : sums[o];
+	}
+
+	// The tail's loads before the first store: in one buffer, the compiler can't move a load past a store, so loads
+	// after stores wait for them one at a time (see elementwise.comp)
+	const uint front = p.numCols - p.tailCols;
+	const bool inTail = TAIL && (t >= front);
+
+	const uint tailBase = p.tailOffset + window * p.tailStride + (t - front) * OUT;
+
+	float tail[OUT];
+
+	if (inTail)
+	{
+		for (uint o = 0; o < OUT; o++)
+			tail[o] = arena[tailBase + o] + sums[o];
+	}
+
 	for (uint o = 0; o < OUT; o++)
 		arena[outBase + o] = sums[o];
+
+	if (inTail)
+	{
+		for (uint o = 0; o < OUT; o++)
+			arena[tailBase + o] = tail[o];
+	}
 }

@@ -47,6 +47,21 @@ namespace gpugrad
 			RecordConvForward(input, output, weights, KernelSize, Dilation, DoBias, false, GpuSpan<OutChannels>(), mix);
 		}
 
+		// ForwardMixIn(), then the activation applied to the output, and the output's last tailTo.GetNumCols() columns
+		// added to tailTo, in the same kernel. Only for an activation the kernel can apply (FusedConvActivation()).
+		template <int MixChannels, bool MixBias>
+		void ForwardMixInActivation(const GpuSpan<InChannels>& input, GpuDenseT<MixChannels, OutChannels, MixBias>& mixIn, const GpuSpan<MixChannels>& mixInput,
+			ConvActivation activation, const GpuSpan<OutChannels>& output, const GpuSpan<OutChannels>& tailTo)
+		{
+			assert(input.GetNumCols() == (output.GetNumCols() + GetReceptiveField()));
+			assert(mixInput.GetNumCols() == output.GetNumCols());
+			assert(activation != ConvActivation::None);
+
+			const ConvMixIn mix = { (uint32_t)MixChannels, mixInput.GetOffset(), mixInput.GetWindowStride(), mixIn.GetParameters().offset, MixBias };
+
+			RecordConvForward(input, output, weights, KernelSize, Dilation, DoBias, false, GpuSpan<OutChannels>(), mix, activation, tailTo);
+		}
+
 		// dInput = the input gradient (set, not added to), plus dAddend in its last dAddend.GetNumCols() columns, in one
 		// kernel
 		void BackwardAdd(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& dOutput, const GpuSpan<InChannels>& dInput,

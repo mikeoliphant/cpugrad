@@ -124,6 +124,42 @@ namespace cpugrad
 			conv.Forward(input, output);
 		}
 
+		// output = activation(conv(input) + mixIn(mixInput)), then output's last tailTo.GetNumCols() columns added to
+		// tailTo: a WaveNet layer's convolution, condition and activation (whose output also goes to the head). Optional:
+		// it is exactly Conv1DForwardMixIn() then ActivationForwardAddTail() in place, which a model can call instead.
+		// Only for an activation that can do its backward from its output (activation.CanBackwardFromOutput()), since
+		// the pre-activation values aren't kept. The GPU does it all in the convolution's kernel for LeakyReLU, saving
+		// the activation's kernel and a pass over the output; for other activations it does the separate steps.
+		template <int InChannels, int OutChannels, int KernelSize, bool DoBias, int Dilation, int MixChannels, bool MixBias>
+		static void Conv1DForwardMixInActivation(Conv1D<InChannels, OutChannels, KernelSize, DoBias, Dilation>& conv, std::type_identity_t<const Span<InChannels>&> input,
+			Dense<MixChannels, OutChannels, MixBias>& mixIn, std::type_identity_t<const Span<MixChannels>&> mixInput, Activation<OutChannels>& activation,
+			std::type_identity_t<const Span<OutChannels>&> output, std::type_identity_t<const Span<OutChannels>&> tailTo)
+		{
+			assert(activation.CanBackwardFromOutput());
+
+			Conv1DForwardMixIn(conv, input, mixIn, mixInput, output);
+
+			ActivationForwardAddTail(activation, output, output, tailTo);
+		}
+
+		// dInput = the slope of the activation whose output is activationOutput, times (the Dense's input gradient plus
+		// dAddend in dInput's last dAddend.GetNumCols() columns): the backward of an activation followed by a Dense (such
+		// as a WaveNet layer's 1x1). Optional: it is exactly DenseBackwardAdd() then activation.BackwardFromOutput() in
+		// place, which a model can call instead. Only if activation.CanBackwardFromOutput(). The GPU does the slope in
+		// the Dense's input-gradient kernel for LeakyReLU, saving the activation's kernel and a pass over dInput; for
+		// other activations it does the separate steps.
+		template <int InChannels, int OutChannels, bool DoBias>
+		static void DenseBackwardAddActivation(Dense<InChannels, OutChannels, DoBias>& dense, std::type_identity_t<const Span<InChannels>&> input,
+			std::type_identity_t<const Span<OutChannels>&> dOutput, std::type_identity_t<const Span<InChannels>&> dInput, std::type_identity_t<const Span<InChannels>&> dAddend,
+			Activation<InChannels>& activation, std::type_identity_t<const Span<InChannels>&> activationOutput)
+		{
+			assert(activation.CanBackwardFromOutput());
+
+			DenseBackwardAdd(dense, input, dOutput, dInput, dAddend);
+
+			activation.BackwardFromOutput(activationOutput, dInput, dInput);
+		}
+
 		// output = activation(input), then the last tailTo.GetNumCols() columns of output added to tailTo
 		template <int Channels>
 		static void ActivationForwardAddTail(Activation<Channels>& activation, std::type_identity_t<const Span<Channels>&> input, std::type_identity_t<const Span<Channels>&> output,

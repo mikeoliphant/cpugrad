@@ -42,6 +42,19 @@ namespace gpugrad
 			RecordConvWeightGradient(input, dOutput, dWeights, 1, 0, DoBias);
 		}
 
+		// BackwardAdd(), then dInput multiplied by the slope of the activation whose output is activationOutput, in the
+		// dInput kernel. Only for an activation the kernel can apply (FusedConvActivation()).
+		void BackwardAddActivation(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& dOutput, const GpuSpan<InChannels>& dInput,
+			const GpuSpan<InChannels>& dAddend, ConvActivation activation, const GpuSpan<InChannels>& activationOutput)
+		{
+			assert((input.GetNumCols() == dOutput.GetNumCols()) && (input.GetNumCols() == dInput.GetNumCols()));
+			assert(activation != ConvActivation::None);
+
+			RecordConvInputGradient(dOutput, dInput, weights, 1, 0, false, dAddend, activation, activationOutput);
+
+			RecordConvWeightGradient(input, dOutput, dWeights, 1, 0, DoBias);
+		}
+
 		void Backward(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& dOutput, const GpuSpan<InChannels>& dInput) override
 		{
 			assert((input.GetNumCols() == dOutput.GetNumCols()) && (input.GetNumCols() == dInput.GetNumCols()));

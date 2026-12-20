@@ -96,6 +96,52 @@ namespace gpugrad
 			conv.ForwardMixIn(input, mixIn, mixInput, output);
 		}
 
+		// One kernel if the activation is one the convolution kernel can apply (LeakyReLU), else Conv1DForwardMixIn()
+		// then ActivationForwardAddTail() (see CpuBackend.h)
+		template <int InChannels, int OutChannels, int KernelSize, bool DoBias, int Dilation, int MixChannels, bool MixBias>
+		static void Conv1DForwardMixInActivation(Conv1D<InChannels, OutChannels, KernelSize, DoBias, Dilation>& conv, std::type_identity_t<const Span<InChannels>&> input,
+			Dense<MixChannels, OutChannels, MixBias>& mixIn, std::type_identity_t<const Span<MixChannels>&> mixInput, Activation<OutChannels>& activation,
+			std::type_identity_t<const Span<OutChannels>&> output, std::type_identity_t<const Span<OutChannels>&> tailTo)
+		{
+			assert(activation.CanBackwardFromOutput());
+
+			const ConvActivation fused = FusedConvActivation(activation.GetType());
+
+			if (fused != ConvActivation::None)
+			{
+				conv.ForwardMixInActivation(input, mixIn, mixInput, fused, output, tailTo);
+
+				return;
+			}
+
+			conv.ForwardMixIn(input, mixIn, mixInput, output);
+
+			activation.ForwardAddTail(output, output, tailTo);
+		}
+
+		// One kernel (plus the weight gradient's) if the activation is one the Dense's input-gradient kernel can apply
+		// (LeakyReLU), else DenseBackwardAdd() then the activation's BackwardFromOutput() (see CpuBackend.h)
+		template <int InChannels, int OutChannels, bool DoBias>
+		static void DenseBackwardAddActivation(Dense<InChannels, OutChannels, DoBias>& dense, std::type_identity_t<const Span<InChannels>&> input,
+			std::type_identity_t<const Span<OutChannels>&> dOutput, std::type_identity_t<const Span<InChannels>&> dInput, std::type_identity_t<const Span<InChannels>&> dAddend,
+			Activation<InChannels>& activation, std::type_identity_t<const Span<InChannels>&> activationOutput)
+		{
+			assert(activation.CanBackwardFromOutput());
+
+			const ConvActivation fused = FusedConvActivation(activation.GetType());
+
+			if (fused != ConvActivation::None)
+			{
+				dense.BackwardAddActivation(input, dOutput, dInput, dAddend, fused, activationOutput);
+
+				return;
+			}
+
+			dense.BackwardAdd(input, dOutput, dInput, dAddend);
+
+			activation.BackwardFromOutput(activationOutput, dInput, dInput);
+		}
+
 		template <int Channels>
 		static void ActivationForwardAddTail(Activation<Channels>& activation, std::type_identity_t<const Span<Channels>&> input, std::type_identity_t<const Span<Channels>&> output,
 			std::type_identity_t<const Span<Channels>&> tailTo)

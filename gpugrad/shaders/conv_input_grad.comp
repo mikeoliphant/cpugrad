@@ -5,6 +5,9 @@
 
 // Conv1D input gradient (Dense is the K = 1 case): dInput[u] (+)= sum over k of W[k]^T dOutput[u - k * D], plus (with
 // ADD) an addend in the last addCols columns.
+// With ACTIVATION, the result is then multiplied by the slope of the activation whose output is act (the activation
+// before this layer: activation.comp's backward from output), as Dense backward then the activation's would
+// (DenseBackwardAddActivation() in the backends).
 // One thread per input column, gathering from the output columns that read it, so no two threads write the same place.
 
 #include "common.glsl"
@@ -15,6 +18,7 @@ layout(constant_id = 2) const uint K = 1;
 layout(constant_id = 3) const uint D = 1;
 layout(constant_id = 4) const bool ACCUMULATE = false;	// add to dInput (Conv1D) or set it (Dense)
 layout(constant_id = 5) const bool ADD = false;			// add the addend
+layout(constant_id = 6) const uint ACTIVATION = 0;		// 0 none, 1 LeakyReLU (ConvActivation in GpuConvKernels.h)
 
 layout(push_constant) uniform Push
 {
@@ -28,6 +32,8 @@ layout(push_constant) uniform Push
 	uint addOffset;
 	uint addStride;
 	uint addCols;		// the addend's columns: dInput's last ones
+	uint actOffset;		// the activation's output, one column per input column
+	uint actStride;
 } p;
 
 void main()
@@ -77,6 +83,15 @@ void main()
 			for (uint i = 0; i < IN; i++)
 				grads[i] += arena[addBase + i];
 		}
+	}
+
+	// The same math as activation.comp's backward from output (LeakyReLU's slope is the same from its input or output)
+	if (ACTIVATION == 1)
+	{
+		const uint actBase = p.actOffset + window * p.actStride + u * IN;
+
+		for (uint i = 0; i < IN; i++)
+			grads[i] = (arena[actBase + i] < 0.0) ? (grads[i] * 0.01) : grads[i];
 	}
 
 	for (uint i = 0; i < IN; i++)

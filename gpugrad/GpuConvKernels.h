@@ -7,6 +7,7 @@
 // Weights are cpugrad's: each tap's Out x In matrix, column-major ([k][in][out]), then the bias [out]. Gradients have
 // the same layout, and are registered with the training context as the same blocks as cpugrad's modules.
 
+#include "Activation.h"	// cpugrad's, for ActivationType
 #include "GpuOps.h"
 
 namespace gpugrad
@@ -87,48 +88,73 @@ namespace gpugrad
 		bool doBias = false;
 	};
 
+	// An activation the convolution kernels can apply themselves (ACTIVATION in conv_forward.comp and
+	// conv_input_grad.comp), with the same math as activation.comp's
+	enum class ConvActivation : uint32_t
+	{
+		None = 0,
+		LeakyReLU = 1
+	};
+
+	// The activation the convolution kernels can apply in place of a separate activation kernel, if any
+	inline ConvActivation FusedConvActivation(cpugrad::ActivationType type)
+	{
+		return (type == cpugrad::ActivationType::LeakyReLU) ? ConvActivation::LeakyReLU : ConvActivation::None;
+	}
+
 	// output (+)= conv(input), then (if it has columns) addend added to the last addend.GetNumCols() columns of output,
-	// then (if it has channels) the mix-in added
+	// then (if it has channels) the mix-in added. Then (if any) the activation applied, and the output's last
+	// tailTo.GetNumCols() columns added to tailTo.
 	template <int InChannels, int OutChannels>
 	void RecordConvForward(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& output, const GpuParameters& weights,
-		int kernelSize, int dilation, bool doBias, bool accumulate, const GpuSpan<OutChannels>& addend = GpuSpan<OutChannels>(), const ConvMixIn& mix = ConvMixIn())
+		int kernelSize, int dilation, bool doBias, bool accumulate, const GpuSpan<OutChannels>& addend = GpuSpan<OutChannels>(), const ConvMixIn& mix = ConvMixIn(),
+		ConvActivation activation = ConvActivation::None, const GpuSpan<OutChannels>& tailTo = GpuSpan<OutChannels>())
 	{
 		assert(addend.GetNumCols() <= output.GetNumCols());
+		assert(tailTo.GetNumCols() <= output.GetNumCols());
 
 		struct
 		{
-			uint32_t inOffset, inStride, outOffset, outStride, numCols, weights, addOffset, addStride, addCols, mixOffset, mixStride, mixWeights;
+			uint32_t inOffset, inStride, outOffset, outStride, numCols, weights, addOffset, addStride, addCols, mixOffset, mixStride, mixWeights,
+				tailOffset, tailStride, tailCols;
 		} push = { input.GetOffset(), input.GetWindowStride(), output.GetOffset(), output.GetWindowStride(), (uint32_t)output.GetNumCols(), weights.offset,
-			addend.GetOffset(), addend.GetWindowStride(), (uint32_t)addend.GetNumCols(), mix.offset, mix.stride, mix.weights };
+			addend.GetOffset(), addend.GetWindowStride(), (uint32_t)addend.GetNumCols(), mix.offset, mix.stride, mix.weights,
+			tailTo.GetOffset(), tailTo.GetWindowStride(), (uint32_t)tailTo.GetNumCols() };
 
 		const bool add = (addend.GetNumCols() > 0);
+		const bool tail = (tailTo.GetNumCols() > 0);
 
 		GpuTrainingContext* context = output.GetContext();
 
-		context->DispatchWrites({ context->RangeOf(output) }, "conv_forward",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias }, push,
-			NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
+		context->DispatchWrites({ context->RangeOf(output), context->RangeOf(tailTo) }, "conv_forward",
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail },
+			push, NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
-	// dInput (+)= conv^T(dOutput), then (if it has columns) dAddend added to the last dAddend.GetNumCols() columns of dInput
+	// dInput (+)= conv^T(dOutput), then (if it has columns) dAddend added to the last dAddend.GetNumCols() columns of
+	// dInput. Then (if any) multiplied by the slope of the activation whose output is activationOutput (a column per
+	// dInput column), as its backward from output would.
 	template <int InChannels, int OutChannels>
 	void RecordConvInputGradient(const GpuSpan<OutChannels>& dOutput, const GpuSpan<InChannels>& dInput, const GpuParameters& weights,
-		int kernelSize, int dilation, bool accumulate, const GpuSpan<InChannels>& dAddend = GpuSpan<InChannels>())
+		int kernelSize, int dilation, bool accumulate, const GpuSpan<InChannels>& dAddend = GpuSpan<InChannels>(),
+		ConvActivation activation = ConvActivation::None, const GpuSpan<InChannels>& activationOutput = GpuSpan<InChannels>())
 	{
 		assert(dAddend.GetNumCols() <= dInput.GetNumCols());
+		assert((activation == ConvActivation::None) || (activationOutput.GetNumCols() == dInput.GetNumCols()));
 
 		struct
 		{
-			uint32_t dOutOffset, dOutStride, dInOffset, dInStride, numOutCols, numInCols, weights, addOffset, addStride, addCols;
+			uint32_t dOutOffset, dOutStride, dInOffset, dInStride, numOutCols, numInCols, weights, addOffset, addStride, addCols, actOffset, actStride;
 		} push = { dOutput.GetOffset(), dOutput.GetWindowStride(), dInput.GetOffset(), dInput.GetWindowStride(),
 			(uint32_t)dOutput.GetNumCols(), (uint32_t)dInput.GetNumCols(), weights.offset, dAddend.GetOffset(), dAddend.GetWindowStride(),
-			(uint32_t)dAddend.GetNumCols() };
+			(uint32_t)dAddend.GetNumCols(), activationOutput.GetOffset(), activationOutput.GetWindowStride() };
 
 		const bool add = (dAddend.GetNumCols() > 0);
 
 		GpuTrainingContext* context = dInput.GetContext();
 
-		context->DispatchWrites({ context->RangeOf(dInput) }, "conv_input_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add }, push,
+		context->DispatchWrites({ context->RangeOf(dInput) }, "conv_input_grad",
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation }, push,
 			NumGroups(dInput.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
