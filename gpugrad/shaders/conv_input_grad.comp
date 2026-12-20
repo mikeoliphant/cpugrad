@@ -19,6 +19,8 @@ layout(constant_id = 3) const uint D = 1;
 layout(constant_id = 4) const bool ACCUMULATE = false;	// add to dInput (Conv1D) or set it (Dense)
 layout(constant_id = 5) const bool ADD = false;			// add the addend
 layout(constant_id = 6) const uint ACTIVATION = 0;		// 0 none, 1 LeakyReLU (ConvActivation in GpuConvKernels.h)
+layout(constant_id = 7) const bool VEC_IN = false;		// read and write [in] columns as vec4s (IN and their offsets are multiples of 4)
+layout(constant_id = 8) const bool VEC_OUT = false;		// read dOutput and the weights' [out] rows as vec4s (OUT and their offsets are)
 
 layout(push_constant) uniform Push
 {
@@ -48,8 +50,23 @@ void main()
 
 	float grads[IN];
 
-	for (uint i = 0; i < IN; i++)
-		grads[i] = ACCUMULATE ? arena[dInBase + i] : 0.0;
+	if (VEC_IN)
+	{
+		for (uint i = 0; i < IN; i += 4)
+		{
+			const vec4 v = ACCUMULATE ? Load4(dInBase + i) : vec4(0.0);
+
+			grads[i] = v.x;
+			grads[i + 1] = v.y;
+			grads[i + 2] = v.z;
+			grads[i + 3] = v.w;
+		}
+	}
+	else
+	{
+		for (uint i = 0; i < IN; i++)
+			grads[i] = ACCUMULATE ? arena[dInBase + i] : 0.0;
+	}
 
 	for (uint k = 0; k < K; k++)
 	{
@@ -62,13 +79,44 @@ void main()
 
 		float dOut[OUT];
 
-		for (uint o = 0; o < OUT; o++)
-			dOut[o] = arena[dOutBase + o];
+		if (VEC_OUT)
+		{
+			for (uint o = 0; o < OUT; o += 4)
+			{
+				const vec4 v = Load4(dOutBase + o);
+
+				dOut[o] = v.x;
+				dOut[o + 1] = v.y;
+				dOut[o + 2] = v.z;
+				dOut[o + 3] = v.w;
+			}
+		}
+		else
+		{
+			for (uint o = 0; o < OUT; o++)
+				dOut[o] = arena[dOutBase + o];
+		}
 
 		for (uint i = 0; i < IN; i++)
 		{
-			for (uint o = 0; o < OUT; o++)
-				grads[i] += arena[p.weights + (k * IN + i) * OUT + o] * dOut[o];
+			if (VEC_OUT)
+			{
+				// The same sum, in the same order, as the scalar loop
+				for (uint o = 0; o < OUT; o += 4)
+				{
+					const vec4 w = Load4(p.weights + (k * IN + i) * OUT + o);
+
+					grads[i] += w.x * dOut[o];
+					grads[i] += w.y * dOut[o + 1];
+					grads[i] += w.z * dOut[o + 2];
+					grads[i] += w.w * dOut[o + 3];
+				}
+			}
+			else
+			{
+				for (uint o = 0; o < OUT; o++)
+					grads[i] += arena[p.weights + (k * IN + i) * OUT + o] * dOut[o];
+			}
 		}
 	}
 
@@ -80,8 +128,23 @@ void main()
 		{
 			const uint addBase = p.addOffset + window * p.addStride + (u - front) * IN;
 
-			for (uint i = 0; i < IN; i++)
-				grads[i] += arena[addBase + i];
+			if (VEC_IN)
+			{
+				for (uint i = 0; i < IN; i += 4)
+				{
+					const vec4 a = Load4(addBase + i);
+
+					grads[i] += a.x;
+					grads[i + 1] += a.y;
+					grads[i + 2] += a.z;
+					grads[i + 3] += a.w;
+				}
+			}
+			else
+			{
+				for (uint i = 0; i < IN; i++)
+					grads[i] += arena[addBase + i];
+			}
 		}
 	}
 
@@ -90,10 +153,33 @@ void main()
 	{
 		const uint actBase = p.actOffset + window * p.actStride + u * IN;
 
-		for (uint i = 0; i < IN; i++)
-			grads[i] = (arena[actBase + i] < 0.0) ? (grads[i] * 0.01) : grads[i];
+		if (VEC_IN)
+		{
+			for (uint i = 0; i < IN; i += 4)
+			{
+				const vec4 a = Load4(actBase + i);
+
+				grads[i] = (a.x < 0.0) ? (grads[i] * 0.01) : grads[i];
+				grads[i + 1] = (a.y < 0.0) ? (grads[i + 1] * 0.01) : grads[i + 1];
+				grads[i + 2] = (a.z < 0.0) ? (grads[i + 2] * 0.01) : grads[i + 2];
+				grads[i + 3] = (a.w < 0.0) ? (grads[i + 3] * 0.01) : grads[i + 3];
+			}
+		}
+		else
+		{
+			for (uint i = 0; i < IN; i++)
+				grads[i] = (arena[actBase + i] < 0.0) ? (grads[i] * 0.01) : grads[i];
+		}
 	}
 
-	for (uint i = 0; i < IN; i++)
-		arena[dInBase + i] = grads[i];
+	if (VEC_IN)
+	{
+		for (uint i = 0; i < IN; i += 4)
+			Store4(dInBase + i, vec4(grads[i], grads[i + 1], grads[i + 2], grads[i + 3]));
+	}
+	else
+	{
+		for (uint i = 0; i < IN; i++)
+			arena[dInBase + i] = grads[i];
+	}
 }

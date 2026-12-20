@@ -23,6 +23,8 @@ layout(constant_id = 7) const uint MIX_IN = 0;			// the mixed-in input's channel
 layout(constant_id = 8) const bool MIX_BIAS = false;		// whether the mix-in's Dense has a bias
 layout(constant_id = 9) const uint ACTIVATION = 0;		// 0 none, 1 LeakyReLU (ConvActivation in GpuConvKernels.h)
 layout(constant_id = 10) const bool TAIL = false;		// add the activated output's last columns to the tail span
+layout(constant_id = 11) const bool VEC_IN = false;		// read the input as vec4s (IN and its offsets are multiples of 4)
+layout(constant_id = 12) const bool VEC_OUT = false;		// read and write [out] rows as vec4s (OUT and their offsets are)
 
 layout(push_constant) uniform Push
 {
@@ -56,8 +58,23 @@ void main()
 
 	float sums[OUT];
 
-	for (uint o = 0; o < OUT; o++)
-		sums[o] = ACCUMULATE ? arena[outBase + o] : 0.0;
+	if (VEC_OUT)
+	{
+		for (uint o = 0; o < OUT; o += 4)
+		{
+			const vec4 v = ACCUMULATE ? Load4(outBase + o) : vec4(0.0);
+
+			sums[o] = v.x;
+			sums[o + 1] = v.y;
+			sums[o + 2] = v.z;
+			sums[o + 3] = v.w;
+		}
+	}
+	else
+	{
+		for (uint o = 0; o < OUT; o++)
+			sums[o] = ACCUMULATE ? arena[outBase + o] : 0.0;
+	}
 
 	// The mix-in first, as if its Dense had written the output and the convolution added to it: the same sums in the
 	// same order, so the same results
@@ -69,8 +86,23 @@ void main()
 		{
 			const float m = arena[mixBase + i];
 
-			for (uint o = 0; o < OUT; o++)
-				sums[o] += arena[p.mixWeights + i * OUT + o] * m;
+			if (VEC_OUT)
+			{
+				for (uint o = 0; o < OUT; o += 4)
+				{
+					const vec4 w = Load4(p.mixWeights + i * OUT + o);
+
+					sums[o] += w.x * m;
+					sums[o + 1] += w.y * m;
+					sums[o + 2] += w.z * m;
+					sums[o + 3] += w.w * m;
+				}
+			}
+			else
+			{
+				for (uint o = 0; o < OUT; o++)
+					sums[o] += arena[p.mixWeights + i * OUT + o] * m;
+			}
 		}
 
 		if (MIX_BIAS)
@@ -86,21 +118,66 @@ void main()
 
 		float x[IN];
 
-		for (uint i = 0; i < IN; i++)
-			x[i] = arena[tap + i];
+		if (VEC_IN)
+		{
+			for (uint i = 0; i < IN; i += 4)
+			{
+				const vec4 v = Load4(tap + i);
+
+				x[i] = v.x;
+				x[i + 1] = v.y;
+				x[i + 2] = v.z;
+				x[i + 3] = v.w;
+			}
+		}
+		else
+		{
+			for (uint i = 0; i < IN; i++)
+				x[i] = arena[tap + i];
+		}
 
 		// Input channels outside, so the weights are read in order (the GPU loads runs of them at once)
 		for (uint i = 0; i < IN; i++)
 		{
-			for (uint o = 0; o < OUT; o++)
-				sums[o] += arena[p.weights + (k * IN + i) * OUT + o] * x[i];
+			if (VEC_OUT)
+			{
+				for (uint o = 0; o < OUT; o += 4)
+				{
+					const vec4 w = Load4(p.weights + (k * IN + i) * OUT + o);
+
+					sums[o] += w.x * x[i];
+					sums[o + 1] += w.y * x[i];
+					sums[o + 2] += w.z * x[i];
+					sums[o + 3] += w.w * x[i];
+				}
+			}
+			else
+			{
+				for (uint o = 0; o < OUT; o++)
+					sums[o] += arena[p.weights + (k * IN + i) * OUT + o] * x[i];
+			}
 		}
 	}
 
 	if (HAS_BIAS)
 	{
-		for (uint o = 0; o < OUT; o++)
-			sums[o] += arena[p.weights + K * OUT * IN + o];
+		if (VEC_OUT)
+		{
+			for (uint o = 0; o < OUT; o += 4)
+			{
+				const vec4 b = Load4(p.weights + K * OUT * IN + o);
+
+				sums[o] += b.x;
+				sums[o + 1] += b.y;
+				sums[o + 2] += b.z;
+				sums[o + 3] += b.w;
+			}
+		}
+		else
+		{
+			for (uint o = 0; o < OUT; o++)
+				sums[o] += arena[p.weights + K * OUT * IN + o];
+		}
 	}
 
 	if (ADD)
@@ -111,8 +188,23 @@ void main()
 		{
 			const uint addBase = p.addOffset + window * p.addStride + (t - front) * OUT;
 
-			for (uint o = 0; o < OUT; o++)
-				sums[o] += arena[addBase + o];
+			if (VEC_OUT)
+			{
+				for (uint o = 0; o < OUT; o += 4)
+				{
+					const vec4 a = Load4(addBase + o);
+
+					sums[o] += a.x;
+					sums[o + 1] += a.y;
+					sums[o + 2] += a.z;
+					sums[o + 3] += a.w;
+				}
+			}
+			else
+			{
+				for (uint o = 0; o < OUT; o++)
+					sums[o] += arena[addBase + o];
+			}
 		}
 	}
 
@@ -132,18 +224,45 @@ void main()
 
 	float tail[OUT];
 
-	if (inTail)
+	if (VEC_OUT)
 	{
-		for (uint o = 0; o < OUT; o++)
-			tail[o] = arena[tailBase + o] + sums[o];
+		if (inTail)
+		{
+			for (uint o = 0; o < OUT; o += 4)
+			{
+				const vec4 v = Load4(tailBase + o);
+
+				tail[o] = v.x + sums[o];
+				tail[o + 1] = v.y + sums[o + 1];
+				tail[o + 2] = v.z + sums[o + 2];
+				tail[o + 3] = v.w + sums[o + 3];
+			}
+		}
+
+		for (uint o = 0; o < OUT; o += 4)
+			Store4(outBase + o, vec4(sums[o], sums[o + 1], sums[o + 2], sums[o + 3]));
+
+		if (inTail)
+		{
+			for (uint o = 0; o < OUT; o += 4)
+				Store4(tailBase + o, vec4(tail[o], tail[o + 1], tail[o + 2], tail[o + 3]));
+		}
 	}
-
-	for (uint o = 0; o < OUT; o++)
-		arena[outBase + o] = sums[o];
-
-	if (inTail)
+	else
 	{
+		if (inTail)
+		{
+			for (uint o = 0; o < OUT; o++)
+				tail[o] = arena[tailBase + o] + sums[o];
+		}
+
 		for (uint o = 0; o < OUT; o++)
-			arena[tailBase + o] = tail[o];
+			arena[outBase + o] = sums[o];
+
+		if (inTail)
+		{
+			for (uint o = 0; o < OUT; o++)
+				arena[tailBase + o] = tail[o];
+		}
 	}
 }

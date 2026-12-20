@@ -20,6 +20,23 @@ layout(std430, binding = 0) buffer Arena
 	float arena[];
 };
 
+// The arena's memory as vec4s: Load4() and Store4() read and write 4 floats at once, from an offset that is a multiple
+// of 4 (kernels have VEC specialization constants for this, which the host sets only when every offset involved is)
+layout(std430, binding = 0) buffer Arena4
+{
+	vec4 arena4[];
+};
+
+vec4 Load4(uint offset)
+{
+	return arena4[offset >> 2];
+}
+
+void Store4(uint offset, vec4 value)
+{
+	arena4[offset >> 2] = value;
+}
+
 // The arena's memory as uints, for tables of offsets
 layout(std430, binding = 0) readonly buffer ArenaWords
 {

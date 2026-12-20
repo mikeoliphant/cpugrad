@@ -55,11 +55,13 @@ namespace gpugrad
 	class GpuTrainingContext
 	{
 	public:
-		// All memory is in one storage buffer: parameters first, then the arena. Offsets are in floats.
-		GpuTrainingContext(GpuDevice& device, size_t numWindows, size_t parameterCapacity, size_t arenaCapacity) :
+		// All memory is in one storage buffer: parameters first (numParameters floats at most, in all), then the arena.
+		// Offsets are in floats. Parameter blocks start on 4 floats (for kernels that read them as vec4s), and the arena
+		// on 16.
+		GpuTrainingContext(GpuDevice& device, size_t numWindows, size_t numParameters, size_t arenaCapacity) :
 			device(device),
 			numWindows(numWindows),
-			parameterCapacity(parameterCapacity),
+			parameterCapacity(ParameterCapacity(numParameters)),
 			arena(this, (uint32_t)parameterCapacity, arenaCapacity, numWindows)
 		{
 			const VkDeviceSize bytes = (parameterCapacity + arenaCapacity) * sizeof(float);
@@ -150,6 +152,8 @@ namespace gpugrad
 
 		GpuParameters AllocateParameters(size_t count)
 		{
+			parameterSize = (parameterSize + 3) & ~(size_t)3;
+
 			if ((parameterSize + count) > parameterCapacity)
 				throw std::runtime_error("GPU parameter memory is full");
 
@@ -565,6 +569,13 @@ namespace gpugrad
 		static constexpr uint32_t MaxProfiledDispatches = 4096;
 
 	private:
+		// Room for numParameters floats in blocks that each start on 4 floats: no block is empty, so each pads at most 3
+		// floats (no more than 3 * numParameters in all). Rounded up to 16, where the arena starts.
+		static size_t ParameterCapacity(size_t numParameters)
+		{
+			return ((4 * numParameters) + 15) & ~(size_t)15;
+		}
+
 		// After a submit: totals each profiled kernel's time. Returns the GPU time in microseconds (0 without timestamps).
 		double ReadTimestamps()
 		{

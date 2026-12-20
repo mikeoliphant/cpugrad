@@ -6,10 +6,35 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <initializer_list>
 
 namespace gpugrad
 {
 	class GpuTrainingContext;
+
+	// Whether kernels can read and write memory at these offsets and strides (in floats) as vec4s: all are multiples
+	// of 4. CPUGRAD_GPU_NO_VEC4=1 turns vec4 access off, for comparing.
+	inline bool Vec4Aligned(std::initializer_list<uint32_t> values)
+	{
+		static const bool disabled = []()
+		{
+			const char* setting = std::getenv("CPUGRAD_GPU_NO_VEC4");
+
+			return (setting != nullptr) && (std::atoi(setting) != 0);
+		}();
+
+		if (disabled)
+			return false;
+
+		for (uint32_t value : values)
+		{
+			if ((value & 3) != 0)
+				return false;
+		}
+
+		return true;
+	}
 
 	// A range of arena words, [begin, end). An empty range overlaps nothing.
 	struct GpuRange

@@ -124,10 +124,16 @@ namespace gpugrad
 		const bool add = (addend.GetNumCols() > 0);
 		const bool tail = (tailTo.GetNumCols() > 0);
 
+		// vec4 access where the channels and every offset involved allow it
+		const bool vecIn = ((InChannels % 4) == 0) && Vec4Aligned({ input.GetOffset(), input.GetWindowStride() });
+		const bool vecOut = ((OutChannels % 4) == 0) && Vec4Aligned({ output.GetOffset(), output.GetWindowStride(), weights.offset }) &&
+			((mix.channels == 0) || Vec4Aligned({ mix.weights })) && (!add || Vec4Aligned({ addend.GetOffset(), addend.GetWindowStride() })) &&
+			(!tail || Vec4Aligned({ tailTo.GetOffset(), tailTo.GetWindowStride() }));
+
 		GpuTrainingContext* context = output.GetContext();
 
 		context->DispatchWrites({ context->RangeOf(output), context->RangeOf(tailTo) }, "conv_forward",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail },
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail, vecIn, vecOut },
 			push, NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -151,10 +157,16 @@ namespace gpugrad
 
 		const bool add = (dAddend.GetNumCols() > 0);
 
+		// vec4 access where the channels and every offset involved allow it
+		const bool vecIn = ((InChannels % 4) == 0) && Vec4Aligned({ dInput.GetOffset(), dInput.GetWindowStride() }) &&
+			(!add || Vec4Aligned({ dAddend.GetOffset(), dAddend.GetWindowStride() })) &&
+			((activation == ConvActivation::None) || Vec4Aligned({ activationOutput.GetOffset(), activationOutput.GetWindowStride() }));
+		const bool vecOut = ((OutChannels % 4) == 0) && Vec4Aligned({ dOutput.GetOffset(), dOutput.GetWindowStride(), weights.offset });
+
 		GpuTrainingContext* context = dInput.GetContext();
 
 		context->DispatchWrites({ context->RangeOf(dInput) }, "conv_input_grad",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation }, push,
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation, vecIn, vecOut }, push,
 			NumGroups(dInput.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 

@@ -15,6 +15,7 @@ layout(constant_id = 0) const uint C = 1;
 layout(constant_id = 1) const uint TYPE = 0;	// cpugrad::ActivationType: 0 LeakyReLU, 1 FastTanh
 layout(constant_id = 2) const uint MODE = 0;	// 0 forward, 1 backward, 2 backward from output
 layout(constant_id = 3) const bool ADD_TAIL = false;
+layout(constant_id = 4) const bool VEC = false;		// read and write as vec4s (C and every offset and stride are multiples of 4)
 
 layout(push_constant) uniform Push
 {
@@ -73,12 +74,49 @@ void main()
 	const uint bBase = p.bOffset + window * p.bStride + t * C;
 	const uint cBase = p.cOffset + window * p.cStride + t * C;
 
-	// Every load before the first store (see elementwise.comp)
+	// Every load before the first store (see elementwise.comp). As vec4s, the loads are gathered first (the math is
+	// the same).
+	float aValues[C];
+	float bValues[C];
+
+	if (VEC)
+	{
+		for (uint c = 0; c < C; c += 4)
+		{
+			const vec4 a = Load4(aBase + c);
+
+			aValues[c] = a.x;
+			aValues[c + 1] = a.y;
+			aValues[c + 2] = a.z;
+			aValues[c + 3] = a.w;
+
+			if (MODE != 0)
+			{
+				const vec4 b = Load4(bBase + c);
+
+				bValues[c] = b.x;
+				bValues[c + 1] = b.y;
+				bValues[c + 2] = b.z;
+				bValues[c + 3] = b.w;
+			}
+		}
+	}
+	else
+	{
+		for (uint c = 0; c < C; c++)
+		{
+			aValues[c] = arena[aBase + c];
+
+			if (MODE != 0)
+				bValues[c] = arena[bBase + c];
+		}
+	}
+
 	float results[C];
 
 	for (uint c = 0; c < C; c++)
 	{
-		const float a = arena[aBase + c];
+		const float a = aValues[c];
 
 		if (MODE == 0)
 		{
@@ -89,7 +127,7 @@ void main()
 		}
 		else
 		{
-			const float b = arena[bBase + c];
+			const float b = bValues[c];
 
 			// LeakyReLU's slope is the same from its input or its output
 			if (TYPE == 0)
@@ -106,18 +144,45 @@ void main()
 
 	float tail[C];
 
-	if (inTail)
+	if (VEC)
 	{
-		for (uint c = 0; c < C; c++)
-			tail[c] = arena[tailBase + c] + results[c];
+		if (inTail)
+		{
+			for (uint c = 0; c < C; c += 4)
+			{
+				const vec4 v = Load4(tailBase + c);
+
+				tail[c] = v.x + results[c];
+				tail[c + 1] = v.y + results[c + 1];
+				tail[c + 2] = v.z + results[c + 2];
+				tail[c + 3] = v.w + results[c + 3];
+			}
+		}
+
+		for (uint c = 0; c < C; c += 4)
+			Store4(cBase + c, vec4(results[c], results[c + 1], results[c + 2], results[c + 3]));
+
+		if (inTail)
+		{
+			for (uint c = 0; c < C; c += 4)
+				Store4(tailBase + c, vec4(tail[c], tail[c + 1], tail[c + 2], tail[c + 3]));
+		}
 	}
-
-	for (uint c = 0; c < C; c++)
-		arena[cBase + c] = results[c];
-
-	if (inTail)
+	else
 	{
+		if (inTail)
+		{
+			for (uint c = 0; c < C; c++)
+				tail[c] = arena[tailBase + c] + results[c];
+		}
+
 		for (uint c = 0; c < C; c++)
-			arena[tailBase + c] = tail[c];
+			arena[cBase + c] = results[c];
+
+		if (inTail)
+		{
+			for (uint c = 0; c < C; c++)
+				arena[tailBase + c] = tail[c];
+		}
 	}
 }

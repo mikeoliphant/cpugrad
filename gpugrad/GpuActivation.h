@@ -77,9 +77,13 @@ namespace gpugrad
 
 			const bool addTail = (tailTo.GetNumCols() > 0);
 
+			// vec4 access where the channels and every offset involved allow it (b is only read backward)
+			const bool vec = ((Channels % 4) == 0) && Vec4Aligned({ a.GetOffset(), a.GetWindowStride(), c.GetOffset(), c.GetWindowStride() }) &&
+				((mode == Mode::Forward) || Vec4Aligned({ b.GetOffset(), b.GetWindowStride() })) && (!addTail || Vec4Aligned({ tailTo.GetOffset(), tailTo.GetWindowStride() }));
+
 			GpuTrainingContext* context = c.GetContext();
 
-			context->DispatchWrites({ context->RangeOf(c), context->RangeOf(tailTo) }, "activation", { Channels, (uint32_t)type, (uint32_t)mode, addTail }, push, NumGroups(c.GetNumCols()),
+			context->DispatchWrites({ context->RangeOf(c), context->RangeOf(tailTo) }, "activation", { Channels, (uint32_t)type, (uint32_t)mode, addTail, vec }, push, NumGroups(c.GetNumCols()),
 				(uint32_t)context->GetNumWindows());
 		}
 
