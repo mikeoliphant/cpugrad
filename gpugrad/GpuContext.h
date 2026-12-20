@@ -10,6 +10,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <span>
+#include <stdexcept>
 #include <map>
 #include <memory>
 #include <string>
@@ -242,6 +243,9 @@ namespace gpugrad
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
 			pipelines->SetDataBuffer(data);
+
+			// Changing the descriptor set invalidates what was recorded
+			recording = Recording::None;
 		}
 
 		// count floats into the data buffer at offset (in floats)
@@ -339,16 +343,18 @@ namespace gpugrad
 				std::copy_n(HostMemory() + span.GetOffset() + window * span.GetWindowStride(), windowFloats, data + window * windowFloats);
 		}
 
-		// Recording: modules call Dispatch() between Begin() and Submit()
+		// Recording: modules call Dispatch() between Begin() and Submit(). What was recorded can be run again with
+		// Resubmit() (see CanResubmit()), skipping the recording.
 
 		void Begin()
 		{
 			GPU_CHECK(vkResetCommandBuffer(commandBuffer, 0));
 
 			VkCommandBufferBeginInfo beginInfo{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-			beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
 			GPU_CHECK(vkBeginCommandBuffer(commandBuffer, &beginInfo));
+
+			recording = parametersChanged ? Recording::WithParameterUpload : Recording::Started;
 
 			deferredReads.clear();
 			barrierPending = false;
@@ -443,7 +449,7 @@ namespace gpugrad
 		{
 			FlushDeferredBarrier();
 
-			std::memcpy(HostMemory() + offset, words, numWords * sizeof(uint32_t));
+			SetHostWords(offset, words, numWords);
 
 			VkBufferCopy region{ offset * sizeof(float), offset * sizeof(float), numWords * sizeof(uint32_t) };
 
@@ -483,33 +489,46 @@ namespace gpugrad
 
 			GPU_CHECK(vkEndCommandBuffer(commandBuffer));
 
+			// Only a recording that uploads the parameters can run again after they change
+			recording = (recording == Recording::WithParameterUpload) ? Recording::ReusableWithParameterUpload : Recording::Reusable;
+
 			device.SubmitAndWait(commandBuffer);
 
-			if (queryPool == VK_NULL_HANDLE)
-				return 0;
-
-			const uint32_t numQueries = 2 + (uint32_t)profiledDispatches.size();
-
-			std::vector<uint64_t> stamps(numQueries);
-
-			GPU_CHECK(vkGetQueryPoolResults(device.GetDevice(), queryPool, 0, numQueries, numQueries * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
-				VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
-
-			// Profiled kernels: the time from the previous timestamp
-			uint64_t previous = stamps[0];
-
-			for (size_t i = 0; i < profiledDispatches.size(); i++)
-			{
-				KernelTime& time = kernelTimes[profiledDispatches[i]];
-
-				time.microseconds += ToMicroseconds(stamps[2 + i] - previous);
-				time.count++;
-
-				previous = stamps[2 + i];
-			}
-
-			return ToMicroseconds(stamps[1] - stamps[0]);
+			return ReadTimestamps();
 		}
+
+		// Whether Resubmit() can run the last Begin()...Submit() recording again: nothing has invalidated it (such as
+		// CreateData() reallocating), and it uploads the parameters if they have changed since. The caller keeps track of
+		// whether the same commands are what it wants (the same kernels, push constants and grids).
+		bool CanResubmit() const
+		{
+			if (recording == Recording::ReusableWithParameterUpload)
+				return true;
+
+			return (recording == Recording::Reusable) && !parametersChanged;
+		}
+
+		// Runs the last recording again and waits (see CanResubmit()): its uploads copy what is in the host copy now
+		// (see SetHostWords()). Returns the GPU time in microseconds, as Submit() does.
+		double Resubmit()
+		{
+			if (!CanResubmit())
+				throw std::logic_error("GPU commands resubmitted without a reusable recording");
+
+			parametersChanged = false;
+
+			device.SubmitAndWait(commandBuffer);
+
+			return ReadTimestamps();
+		}
+
+		// Sets numWords words of the arena's host copy at offset: for a recorded upload (RecordUpload()) to copy when
+		// it runs again
+		void SetHostWords(uint32_t offset, const void* words, size_t numWords)
+		{
+			std::memcpy(HostMemory() + offset, words, numWords * sizeof(uint32_t));
+		}
+
 
 		// Profiling: a timestamp after every kernel (each kernel's time includes its barrier), totalled by shader name, or
 		// (in detail) by shader, specialization constants and workgroup grid, which tell the model's layers apart
@@ -546,6 +565,35 @@ namespace gpugrad
 		static constexpr uint32_t MaxProfiledDispatches = 4096;
 
 	private:
+		// After a submit: totals each profiled kernel's time. Returns the GPU time in microseconds (0 without timestamps).
+		double ReadTimestamps()
+		{
+			if (queryPool == VK_NULL_HANDLE)
+				return 0;
+
+			const uint32_t numQueries = 2 + (uint32_t)profiledDispatches.size();
+
+			std::vector<uint64_t> stamps(numQueries);
+
+			GPU_CHECK(vkGetQueryPoolResults(device.GetDevice(), queryPool, 0, numQueries, numQueries * sizeof(uint64_t), stamps.data(), sizeof(uint64_t),
+				VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+
+			// Profiled kernels: the time from the previous timestamp
+			uint64_t previous = stamps[0];
+
+			for (size_t i = 0; i < profiledDispatches.size(); i++)
+			{
+				KernelTime& time = kernelTimes[profiledDispatches[i]];
+
+				time.microseconds += ToMicroseconds(stamps[2 + i] - previous);
+				time.count++;
+
+				previous = stamps[2 + i];
+			}
+
+			return ToMicroseconds(stamps[1] - stamps[0]);
+		}
+
 		// Throws if a buffer is larger than the device can allocate
 		void CheckBufferSize(VkDeviceSize bytes, const char* what) const
 		{
@@ -712,6 +760,18 @@ namespace gpugrad
 		size_t parameterCapacity;
 		size_t parameterSize = 0;
 		bool parametersChanged = false;
+
+		// What the command buffer holds
+		enum class Recording
+		{
+			None,
+			Started,						// being recorded (or submitted with Download() and friends' own buffers)
+			WithParameterUpload,			// being recorded, starting with the parameter upload
+			Reusable,						// recorded and submitted, without the parameter upload
+			ReusableWithParameterUpload		// recorded and submitted, with it
+		};
+
+		Recording recording = Recording::None;
 		std::vector<GradientBlock> gradientBlocks;
 
 		GpuArena arena;

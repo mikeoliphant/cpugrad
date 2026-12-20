@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -90,6 +91,8 @@ namespace gpugrad
 		// each window gets its own cpugrad loss (losses keep scratch state).
 		void SetLoss(const cpugrad::LossSpec& spec) override
 		{
+			recordedStep.reset();
+
 			mseWeight = 0;
 			mrStftWeight = 0;
 			gpuLoss = true;
@@ -220,6 +223,33 @@ namespace gpugrad
 
 			Mark(Phase::Weights);
 
+			const bool lossOnGpu = gpuLoss && ((mrStftWeight == 0) || !batchSpectra.empty());
+
+			// A step with the loss on the GPU is one recording, the same from step to step but for the window offsets
+			// (which it uploads) unless the push constants change: it's recorded once and run again
+			const RecordedStep step{ batches.size(), lossScale, dataSamples };
+
+			if (lossOnGpu && (recordedStep == step) && context.CanResubmit())
+			{
+				context.SetHostWords(windowOffsetsTable, windowOffsets.data(), windowOffsets.size());
+
+				Mark(Phase::Record);
+
+				profile.gpuFirst += context.Resubmit();
+
+				Mark(Phase::Submit);
+
+				AddGradientsTo(optimizer);
+
+				Mark(Phase::AddGradients);
+
+				EndStep();
+
+				return;
+			}
+
+			recordedStep.reset();
+
 			context.Begin();
 
 			context.RecordUpload(windowOffsetsTable, windowOffsets.data(), windowOffsets.size());
@@ -233,7 +263,7 @@ namespace gpugrad
 			profile.forwardDispatches = context.GetNumDispatches();
 
 			// The MR-STFT loss runs on the GPU if its target spectra could be stored there
-			if (gpuLoss && ((mrStftWeight == 0) || !batchSpectra.empty()))
+			if (lossOnGpu)
 			{
 				// One submit: loss and backward follow on the GPU. The MSE kernel also sets dOutput (to zero, without
 				// an MSE term).
@@ -254,6 +284,8 @@ namespace gpugrad
 				Mark(Phase::Record);
 
 				profile.gpuFirst += context.Submit();
+
+				recordedStep = step;
 
 				Mark(Phase::Submit);
 			}
@@ -545,6 +577,19 @@ namespace gpugrad
 		GpuSpan<1> dInput;
 
 		size_t dataSamples = 0;		// of the training data (input, then target) on the GPU
+
+		// What the last step recorded (with the loss on the GPU) depends on, besides the window offsets: when the next
+		// step's is the same, the recording is run again (GpuTrainingContext::Resubmit())
+		struct RecordedStep
+		{
+			size_t numActive;
+			double lossScale;
+			size_t dataSamples;
+
+			bool operator==(const RecordedStep&) const = default;
+		};
+
+		std::optional<RecordedStep> recordedStep;
 		std::vector<uint32_t> windowOffsets;	// each window's offset into it, this step
 		uint32_t windowOffsetsTable = 0;	// their copy in the arena
 		bool gpuLoss = false;			// whether the loss's terms can run on the GPU
