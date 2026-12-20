@@ -104,7 +104,7 @@ void main()
 				// The same sum, in the same order, as the scalar loop
 				for (uint o = 0; o < OUT; o += 4)
 				{
-					const vec4 w = Load4(p.weights + (k * IN + i) * OUT + o);
+					const vec4 w = LoadReadOnly4(p.weights + (k * IN + i) * OUT + o);
 
 					grads[i] += w.x * dOut[o];
 					grads[i] += w.y * dOut[o + 1];
@@ -115,7 +115,7 @@ void main()
 			else
 			{
 				for (uint o = 0; o < OUT; o++)
-					grads[i] += arena[p.weights + (k * IN + i) * OUT + o] * dOut[o];
+					grads[i] += LoadReadOnly(p.weights + (k * IN + i) * OUT + o) * dOut[o];
 			}
 		}
 	}

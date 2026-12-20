@@ -37,6 +37,30 @@ void Store4(uint offset, vec4 value)
 	arena4[offset >> 2] = value;
 }
 
+// The arena's memory read-only and not aliased: for memory a kernel reads but doesn't write (such as weights and
+// tables), so the compiler can treat those reads as constant for the kernel and needn't keep them in order with its
+// stores (on AMD, weights every thread reads at the same address then load through the scalar unit; on NVIDIA, the
+// read-only cache path). Only for memory no thread of the kernel writes.
+layout(std430, binding = 0) readonly restrict buffer ArenaReadOnly
+{
+	float readOnlyArena[];
+};
+
+layout(std430, binding = 0) readonly restrict buffer ArenaReadOnly4
+{
+	vec4 readOnlyArena4[];
+};
+
+float LoadReadOnly(uint offset)
+{
+	return readOnlyArena[offset];
+}
+
+vec4 LoadReadOnly4(uint offset)
+{
+	return readOnlyArena4[offset >> 2];
+}
+
 // The arena's memory as uints, for tables of offsets
 layout(std430, binding = 0) readonly buffer ArenaWords
 {
