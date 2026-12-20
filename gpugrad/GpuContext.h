@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <initializer_list>
+#include <span>
 #include <map>
 #include <memory>
 #include <string>
@@ -109,6 +110,9 @@ namespace gpugrad
 
 			if (data.buffer != VK_NULL_HANDLE)
 				device.DestroyBuffer(data);
+
+			if (upload.buffer != VK_NULL_HANDLE)
+				device.DestroyBuffer(upload);
 		}
 
 		GpuTrainingContext(const GpuTrainingContext&) = delete;
@@ -217,9 +221,14 @@ namespace gpugrad
 		}
 
 		// Read-only data for the kernels (the "data" buffer, binding 1), such as training data: numFloats floats,
-		// replacing any earlier. Its contents come from UploadData(). Throws if the device can't allocate it.
+		// replacing any earlier. Its contents come from UploadData(). Throws if the device can't allocate it. A buffer
+		// that is already large enough is kept (so data replaced often, such as each mini-batch's, isn't reallocated
+		// each time).
 		void CreateData(size_t numFloats)
 		{
+			if ((data.buffer != VK_NULL_HANDLE) && (data.size >= numFloats * sizeof(float)))
+				return;
+
 			if (data.buffer != VK_NULL_HANDLE)
 			{
 				pipelines->SetDataBuffer(memory);
@@ -238,15 +247,40 @@ namespace gpugrad
 		// count floats into the data buffer at offset (in floats)
 		void UploadData(size_t offset, const float* values, size_t count)
 		{
-			const VkDeviceSize bytes = count * sizeof(float);
+			UploadData(offset, { std::span<const float>(values, count) });
+		}
 
-			DeviceBuffer upload = device.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+		// Parts one after another into the data buffer from offset (in floats), in one transfer. Goes through a
+		// host-visible buffer that is kept (and grown when needed) for the next upload.
+		void UploadData(size_t offset, std::initializer_list<std::span<const float>> parts)
+		{
+			VkDeviceSize bytes = 0;
 
-			std::memcpy(upload.mapped, values, bytes);
+			for (const std::span<const float>& part : parts)
+				bytes += part.size_bytes();
+
+			if (bytes == 0)
+				return;
+
+			if (upload.size < bytes)
+			{
+				if (upload.buffer != VK_NULL_HANDLE)
+					device.DestroyBuffer(upload);
+
+				upload = device.CreateBuffer(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+			}
+
+			VkDeviceSize position = 0;
+
+			for (const std::span<const float>& part : parts)
+			{
+				if (!part.empty())
+					std::memcpy((char*)upload.mapped + position, part.data(), part.size_bytes());
+
+				position += part.size_bytes();
+			}
 
 			CopyNow(upload, data, { { 0, offset * sizeof(float), bytes } });
-
-			device.DestroyBuffer(upload);
 		}
 
 		void SetData(const float* values, size_t numFloats)
@@ -685,6 +719,7 @@ namespace gpugrad
 		DeviceBuffer memory;
 		DeviceBuffer staging;	// host copy of memory, for parameters and transfers
 		DeviceBuffer data;		// see SetData()
+		DeviceBuffer upload;	// host-visible, for UploadData()
 
 		std::unique_ptr<GpuPipelines> pipelines;
 

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -147,19 +148,21 @@ namespace gpugrad
 			}
 
 			if (batchSpectra.empty())
+			{
 				context.CreateData(2 * numSamples);
+				context.UploadData(0, { std::span<const float>(inputData, numSamples), std::span<const float>(targetData, numSamples) });
 
-			context.UploadData(0, inputData, numSamples);
-			context.UploadData(numSamples, targetData, numSamples);
-
-			if (batchSpectra.empty())
 				return;
+			}
 
-			// The spectra, a chunk of batches at a time
+			// The spectra, a chunk of batches at a time, the first chunk uploaded with the input and target (in one
+			// transfer, for data set often, such as each mini-batch's). The chunk buffer is kept too.
 			const size_t receptiveField = windowSamples - outputSamples;
-			const size_t chunkBatches = 64;
+			const size_t chunkBatches = std::min<size_t>(64, batches.size());
 
-			std::vector<float> chunk(chunkBatches * spectraFloats);
+			std::vector<float>& chunk = spectraChunk;
+
+			chunk.resize(chunkBatches * spectraFloats);
 
 			for (size_t first = 0; first < batches.size(); first += chunkBatches)
 			{
@@ -170,7 +173,12 @@ namespace gpugrad
 
 				mrStft->ComputeTargetSpectra(targets, chunk.data());
 
-				context.UploadData((2 * numSamples) + (first * spectraFloats), chunk.data(), targets.size() * spectraFloats);
+				const std::span<const float> spectra(chunk.data(), targets.size() * spectraFloats);
+
+				if (first == 0)
+					context.UploadData(0, { std::span<const float>(inputData, numSamples), std::span<const float>(targetData, numSamples), spectra });
+				else
+					context.UploadData((2 * numSamples) + (first * spectraFloats), { spectra });
 			}
 		}
 
@@ -544,6 +552,7 @@ namespace gpugrad
 		double mrStftWeight = 0;
 		std::unique_ptr<GpuMrStftLoss> mrStft;
 		std::map<size_t, uint32_t> batchSpectra;	// each batch's target spectra in the data buffer, by its offset
+		std::vector<float> spectraChunk;	// target spectra on their way to the GPU (see SetTrainingData())
 
 		std::vector<float> hostOutput;
 		std::vector<float> hostDOutput;

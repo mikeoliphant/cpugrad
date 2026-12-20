@@ -34,7 +34,7 @@
 		{ \
 			const T* inputPtr = input.GetDataConst(); \
 			const T* multPtr = mult.GetDataConst(); \
-			const T* biasPtr = bias.data(); \
+			const T* biasPtr = bias.GetDataConst(); \
 			\
 			T* outputPtr = output.GetData(); \
 			\
@@ -44,7 +44,7 @@
 		{ \
 			auto outBlock = output.GetEigenMap(); \
 			\
-			outBlock.noalias() = (mult.GetEigenMapConst() * input.GetEigenMapConst()).colwise() + bias; \
+			outBlock.noalias() = (mult.GetEigenMapConst() * input.GetEigenMapConst()).colwise() + bias.GetEigenMapConst(); \
 		}
 
 

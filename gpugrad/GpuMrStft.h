@@ -102,10 +102,10 @@ namespace gpugrad
 		}
 
 		// The spectra of each target (numSamples samples), as cpugrad's loss computes them (double FFTs), rounded to
-		// float: target i's at dest + i * GetSpectraFloatsPerWindow(). Uses every core.
+		// float: target i's at dest + i * GetSpectraFloatsPerWindow(). Uses every core (but no more threads than targets).
 		void ComputeTargetSpectra(const std::vector<const float*>& targets, float* dest) const
 		{
-			const size_t numThreads = std::max(1u, std::thread::hardware_concurrency());
+			const size_t numThreads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), std::max<size_t>(targets.size(), 1));
 
 			std::vector<std::thread> threads;
 
