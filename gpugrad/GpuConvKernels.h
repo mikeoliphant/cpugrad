@@ -11,8 +11,14 @@
 
 namespace gpugrad
 {
-	// Samples each thread sums in the weight-gradient kernel: SAMPLES_PER_THREAD in conv_weight_grad.comp
-	constexpr uint32_t WeightGradSamplesPerThread = 16;
+	// Samples each thread sums in the weight-gradient kernel (SAMPLES_PER_THREAD in conv_weight_grad.comp): from
+	// WeightGradMinSamplesPerThread to WeightGradMaxSamplesPerThread, see WeightGradSamplesPerThread()
+	constexpr uint32_t WeightGradMinSamplesPerThread = 16;
+	constexpr uint32_t WeightGradMaxSamplesPerThread = 64;
+
+	// Below this many sums in flight (workgroups x sums per thread), the weight-gradient kernel runs short of work to
+	// hide memory latency, and fewer samples per thread (more workgroups) is faster
+	constexpr uint64_t WeightGradMinSumsInFlight = 4096;
 
 	// The most weight sums each thread of the weight-gradient kernel keeps (in registers). At 16 x 16 channels, all 272
 	// (with the 32 inputs it loads) spilled to memory on an RX 6700, 35 times slower than 8 x 8. Halves (128) were faster
@@ -31,11 +37,33 @@ namespace gpugrad
 		return tile;
 	}
 
+	// More samples per thread spreads each workgroup's reduction (a subgroup add per sum, then the partials) over more
+	// work, but makes fewer workgroups. The most samples that keep WeightGradMinSumsInFlight. On an RX 6700 (2026-12),
+	// against 16 for every layer, this was 10-30% faster on the dilated convolutions and 1x1s with 8 or more channels
+	// (64), 10% on 3 channels' (32), and kept 16 for the condition mix-ins (one input channel).
+	inline uint32_t WeightGradSamplesPerThread(size_t numCols, size_t numWindows, uint32_t numGroupsZ, uint32_t sumsPerThread)
+	{
+		uint32_t samples = WeightGradMaxSamplesPerThread;
+
+		while (samples > WeightGradMinSamplesPerThread)
+		{
+			const size_t chunkSize = (size_t)GroupSize * samples;
+			const size_t numChunks = (numCols + chunkSize - 1) / chunkSize;
+
+			if ((uint64_t)numChunks * numWindows * numGroupsZ * sumsPerThread >= WeightGradMinSumsInFlight)
+				break;
+
+			samples /= 2;
+		}
+
+		return samples;
+	}
+
 	// The most memory the weight gradients' partial sums can need (see GpuTrainingContext::AddGradientPartials()), for
 	// numWeights weights over windows of at most maxCols columns
 	inline size_t MaxWeightGradientFloats(size_t numWindows, size_t maxCols, size_t numWeights)
 	{
-		const size_t chunkSize = GroupSize * WeightGradSamplesPerThread;
+		const size_t chunkSize = GroupSize * WeightGradMinSamplesPerThread;
 		const size_t maxChunks = (maxCols + chunkSize - 1) / chunkSize;
 
 		// The partials, the reduce kernel's table (two words a workgroup and four a module: at most six a weight), and
@@ -48,24 +76,37 @@ namespace gpugrad
 		return (size_t)kernelSize * outChannels * inChannels + (doBias ? outChannels : 0);
 	}
 
-	// output (+)= conv(input), then (if it has columns) addend added to the last addend.GetNumCols() columns of output
+	// A Dense of a second input mixed into a convolution's output, in the convolution's kernel (see
+	// GpuConv1DT::ForwardMixIn()): its input's span (as offset and window stride, a column per output column) and weights
+	struct ConvMixIn
+	{
+		uint32_t channels = 0;	// 0: no mix-in
+		uint32_t offset = 0;
+		uint32_t stride = 0;
+		uint32_t weights = 0;
+		bool doBias = false;
+	};
+
+	// output (+)= conv(input), then (if it has columns) addend added to the last addend.GetNumCols() columns of output,
+	// then (if it has channels) the mix-in added
 	template <int InChannels, int OutChannels>
 	void RecordConvForward(const GpuSpan<InChannels>& input, const GpuSpan<OutChannels>& output, const GpuParameters& weights,
-		int kernelSize, int dilation, bool doBias, bool accumulate, const GpuSpan<OutChannels>& addend = GpuSpan<OutChannels>())
+		int kernelSize, int dilation, bool doBias, bool accumulate, const GpuSpan<OutChannels>& addend = GpuSpan<OutChannels>(), const ConvMixIn& mix = ConvMixIn())
 	{
 		assert(addend.GetNumCols() <= output.GetNumCols());
 
 		struct
 		{
-			uint32_t inOffset, inStride, outOffset, outStride, numCols, weights, addOffset, addStride, addCols;
+			uint32_t inOffset, inStride, outOffset, outStride, numCols, weights, addOffset, addStride, addCols, mixOffset, mixStride, mixWeights;
 		} push = { input.GetOffset(), input.GetWindowStride(), output.GetOffset(), output.GetWindowStride(), (uint32_t)output.GetNumCols(), weights.offset,
-			addend.GetOffset(), addend.GetWindowStride(), (uint32_t)addend.GetNumCols() };
+			addend.GetOffset(), addend.GetWindowStride(), (uint32_t)addend.GetNumCols(), mix.offset, mix.stride, mix.weights };
 
 		const bool add = (addend.GetNumCols() > 0);
 
 		GpuTrainingContext* context = output.GetContext();
 
-		context->DispatchWrites({ context->RangeOf(output) }, "conv_forward", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add }, push,
+		context->DispatchWrites({ context->RangeOf(output) }, "conv_forward",
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias }, push,
 			NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -100,7 +141,12 @@ namespace gpugrad
 		GpuTrainingContext* context = dOutput.GetContext();
 
 		const uint32_t numWindows = (uint32_t)context->GetNumWindows();
-		const uint32_t chunkSize = GroupSize * WeightGradSamplesPerThread;
+		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels);
+		const uint32_t numTiles = OutChannels / outTile;
+		const uint32_t samplesPerThread = WeightGradSamplesPerThread(dOutput.GetNumCols(), numWindows, (uint32_t)kernelSize * numTiles,
+			outTile * InChannels);
+
+		const uint32_t chunkSize = GroupSize * samplesPerThread;
 		const uint32_t numChunks = (uint32_t)((dOutput.GetNumCols() + chunkSize - 1) / chunkSize);
 
 		const uint32_t partials = context->AddGradientPartials(dWeights, (size_t)numWindows * numChunks);
@@ -111,10 +157,7 @@ namespace gpugrad
 		} sumPush = { input.GetOffset(), input.GetWindowStride(), dOutput.GetOffset(), dOutput.GetWindowStride(), (uint32_t)dOutput.GetNumCols(),
 			partials, numChunks };
 
-		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels);
-		const uint32_t numTiles = OutChannels / outTile;
-
-		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, WeightGradSamplesPerThread, outTile },
+		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, samplesPerThread, outTile },
 			sumPush, numChunks, numWindows, (uint32_t)kernelSize * numTiles);
 	}
 

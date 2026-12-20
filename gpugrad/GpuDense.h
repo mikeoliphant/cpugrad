@@ -85,6 +85,12 @@ namespace gpugrad
 			AddConvWeightGradients(context, weights, dWeights, InChannels, OutChannels, 1, DoBias);
 		}
 
+		// For a convolution's kernel that does this Dense too (GpuConv1DT::ForwardMixIn())
+		const GpuParameters& GetParameters() const
+		{
+			return weights;
+		}
+
 	private:
 		GpuParameters weights;
 		GpuParameters dWeights;

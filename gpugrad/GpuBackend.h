@@ -89,6 +89,13 @@ namespace gpugrad
 			conv.BackwardAdd(input, dOutput, dInput, dAddend);
 		}
 
+		template <int InChannels, int OutChannels, int KernelSize, bool DoBias, int Dilation, int MixChannels, bool MixBias>
+		static void Conv1DForwardMixIn(Conv1D<InChannels, OutChannels, KernelSize, DoBias, Dilation>& conv, std::type_identity_t<const Span<InChannels>&> input,
+			Dense<MixChannels, OutChannels, MixBias>& mixIn, std::type_identity_t<const Span<MixChannels>&> mixInput, std::type_identity_t<const Span<OutChannels>&> output)
+		{
+			conv.ForwardMixIn(input, mixIn, mixInput, output);
+		}
+
 		template <int Channels>
 		static void ActivationForwardAddTail(Activation<Channels>& activation, std::type_identity_t<const Span<Channels>&> input, std::type_identity_t<const Span<Channels>&> output,
 			std::type_identity_t<const Span<Channels>&> tailTo)

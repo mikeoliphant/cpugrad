@@ -110,6 +110,20 @@ namespace cpugrad
 			conv.Backward(input, dOutput, dInput);
 		}
 
+		// output = conv(input) + mixIn(mixInput): a Dense of a second input (such as WaveNet's condition) mixed into a
+		// convolution's output, with mixInput's columns lined up with the output's. Optional: it is exactly
+		// mixIn.Forward(mixInput, output) then conv.Forward(input, output), which a model can call instead. The GPU does
+		// both in the convolution's kernel, saving a kernel and a pass over the output. The backward pass is the two
+		// modules' own (mixIn's weight gradient, the convolution's backward), as without it.
+		template <int InChannels, int OutChannels, int KernelSize, bool DoBias, int Dilation, int MixChannels, bool MixBias>
+		static void Conv1DForwardMixIn(Conv1D<InChannels, OutChannels, KernelSize, DoBias, Dilation>& conv, std::type_identity_t<const Span<InChannels>&> input,
+			Dense<MixChannels, OutChannels, MixBias>& mixIn, std::type_identity_t<const Span<MixChannels>&> mixInput, std::type_identity_t<const Span<OutChannels>&> output)
+		{
+			mixIn.Forward(mixInput, output);
+
+			conv.Forward(input, output);
+		}
+
 		// output = activation(input), then the last tailTo.GetNumCols() columns of output added to tailTo
 		template <int Channels>
 		static void ActivationForwardAddTail(Activation<Channels>& activation, std::type_identity_t<const Span<Channels>&> input, std::type_identity_t<const Span<Channels>&> output,

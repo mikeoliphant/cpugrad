@@ -66,7 +66,7 @@ namespace gpugrad
 			{
 				profile.level = std::atoi(profileSetting);
 
-				context.SetProfiling(profile.level >= 2);
+				context.SetProfiling(profile.level >= 2, profile.level >= 3);
 			}
 
 			// A barrier after every kernel, for checking whether a wrong result comes from a missing barrier
@@ -294,7 +294,9 @@ namespace gpugrad
 		}
 
 	private:
-		// Step profiling (CPUGRAD_GPU_PROFILE=1 times each part of a step, 2 also times each kernel on the GPU). The
+		// Step profiling (CPUGRAD_GPU_PROFILE=1 times each part of a step, 2 also times each kernel on the GPU, 3 each kernel
+		// by its specialization constants and grid, which tell the layers apart: with CPUGRAD_GPU_FULL_BARRIERS=1, so the
+		// weight-gradient kernels don't overlap the kernels after them). The
 		// first WarmupSteps steps are left out. Printed when the trainer is destroyed.
 		using Clock = std::chrono::steady_clock;
 
@@ -412,7 +414,7 @@ namespace gpugrad
 				std::printf("  Kernels (GPU, each time includes its barrier):\n");
 
 				for (const auto& [shader, time] : context.GetKernelTimes())
-					std::printf("    %-20s %9.0f us  %6.1f dispatches\n", shader.c_str(), time.microseconds / steps, (double)time.count / steps);
+					std::printf("    %-20s %9.1f us  %6.1f dispatches\n", shader.c_str(), time.microseconds / steps, (double)time.count / steps);
 			}
 
 			std::fflush(stdout);

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "GpuConvKernels.h"
+#include "GpuDense.h"
 #include "GpuModel.h"
 
 namespace gpugrad
@@ -30,6 +31,20 @@ namespace gpugrad
 			RecordConvWeightGradient(input, dOutput, dWeights, KernelSize, Dilation, DoBias);
 
 			RecordConvInputGradient(dOutput, dInput, weights, KernelSize, Dilation, true);
+		}
+
+		// output = conv(input) + mixIn(mixInput), in one kernel: the same as mixIn.Forward(mixInput, output), then
+		// Forward(input, output). The output is set, not added to. (The backends' Conv1DForwardMixIn().)
+		template <int MixChannels, bool MixBias>
+		void ForwardMixIn(const GpuSpan<InChannels>& input, GpuDenseT<MixChannels, OutChannels, MixBias>& mixIn, const GpuSpan<MixChannels>& mixInput,
+			const GpuSpan<OutChannels>& output)
+		{
+			assert(input.GetNumCols() == (output.GetNumCols() + GetReceptiveField()));
+			assert(mixInput.GetNumCols() == output.GetNumCols());
+
+			const ConvMixIn mix = { (uint32_t)MixChannels, mixInput.GetOffset(), mixInput.GetWindowStride(), mixIn.GetParameters().offset, MixBias };
+
+			RecordConvForward(input, output, weights, KernelSize, Dilation, DoBias, false, GpuSpan<OutChannels>(), mix);
 		}
 
 		// dInput = the input gradient (set, not added to), plus dAddend in its last dAddend.GetNumCols() columns, in one

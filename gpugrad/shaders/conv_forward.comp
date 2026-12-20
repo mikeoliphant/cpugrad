@@ -4,8 +4,9 @@
 // SPDX-License-Identifier: MIT
 
 // Conv1D forward (Dense is the K = 1 case): output[t] (+)= sum over k of W[k] input[t + k * D], plus the bias, plus
-// (with ADD) an addend in the last addCols columns.
-// Weights are [k][out][in], then the bias [out].
+// (with ADD) an addend in the last addCols columns, plus (with MIX_IN channels) a Dense of a second input, mix[t]
+// (Conv1DForwardMixIn() in the backends).
+// Weights are [k][in][out], then the bias [out].
 
 #include "common.glsl"
 
@@ -16,6 +17,8 @@ layout(constant_id = 3) const uint D = 1;
 layout(constant_id = 4) const bool HAS_BIAS = false;
 layout(constant_id = 5) const bool ACCUMULATE = false;	// add to the output (Conv1D) or set it (Dense)
 layout(constant_id = 6) const bool ADD = false;			// add the addend
+layout(constant_id = 7) const uint MIX_IN = 0;			// the mixed-in input's channels (0: none)
+layout(constant_id = 8) const bool MIX_BIAS = false;		// whether the mix-in's Dense has a bias
 
 layout(push_constant) uniform Push
 {
@@ -28,6 +31,9 @@ layout(push_constant) uniform Push
 	uint addOffset;
 	uint addStride;
 	uint addCols;		// the addend's columns: the output's last ones
+	uint mixOffset;		// the mixed-in input, one column per output column
+	uint mixStride;
+	uint mixWeights;	// the mix-in's weights, [in][out], then its bias [out]
 } p;
 
 void main()
@@ -46,6 +52,27 @@ void main()
 	for (uint o = 0; o < OUT; o++)
 		sums[o] = ACCUMULATE ? arena[outBase + o] : 0.0;
 
+	// The mix-in first, as if its Dense had written the output and the convolution added to it: the same sums in the
+	// same order, so the same results
+	if (MIX_IN > 0)
+	{
+		const uint mixBase = p.mixOffset + window * p.mixStride + t * MIX_IN;
+
+		for (uint i = 0; i < MIX_IN; i++)
+		{
+			const float m = arena[mixBase + i];
+
+			for (uint o = 0; o < OUT; o++)
+				sums[o] += arena[p.mixWeights + i * OUT + o] * m;
+		}
+
+		if (MIX_BIAS)
+		{
+			for (uint o = 0; o < OUT; o++)
+				sums[o] += arena[p.mixWeights + MIX_IN * OUT + o];
+		}
+	}
+
 	for (uint k = 0; k < K; k++)
 	{
 		const uint tap = inBase + (t + k * D) * IN;
@@ -55,9 +82,10 @@ void main()
 		for (uint i = 0; i < IN; i++)
 			x[i] = arena[tap + i];
 
-		for (uint o = 0; o < OUT; o++)
+		// Input channels outside, so the weights are read in order (the GPU loads runs of them at once)
+		for (uint i = 0; i < IN; i++)
 		{
-			for (uint i = 0; i < IN; i++)
+			for (uint o = 0; o < OUT; o++)
 				sums[o] += arena[p.weights + (k * IN + i) * OUT + o] * x[i];
 		}
 	}

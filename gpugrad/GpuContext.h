@@ -477,7 +477,8 @@ namespace gpugrad
 			return ToMicroseconds(stamps[1] - stamps[0]);
 		}
 
-		// Profiling: a timestamp after every kernel (each kernel's time includes its barrier), totalled by shader name
+		// Profiling: a timestamp after every kernel (each kernel's time includes its barrier), totalled by shader name, or
+		// (in detail) by shader, specialization constants and workgroup grid, which tell the model's layers apart
 		struct KernelTime
 		{
 			double microseconds = 0;
@@ -485,9 +486,10 @@ namespace gpugrad
 		};
 
 		// Needs timestamps: without them, there's no profiling
-		void SetProfiling(bool enable)
+		void SetProfiling(bool enable, bool detail = false)
 		{
 			profiling = enable && (queryPool != VK_NULL_HANDLE);
+			profileDetail = detail;
 		}
 
 		const std::map<std::string, KernelTime>& GetKernelTimes() const
@@ -540,6 +542,16 @@ namespace gpugrad
 			vkCmdDispatch(commandBuffer, groupsX, groupsY, groupsZ);
 
 			numDispatches++;
+
+			if (profiling && profileDetail)
+			{
+				dispatchLabel = shader + " [";
+
+				for (size_t i = 0; i < specialization.size(); i++)
+					dispatchLabel += (i ? "," : "") + std::to_string(specialization[i]);
+
+				dispatchLabel += "] " + std::to_string(groupsX) + "x" + std::to_string(groupsY) + "x" + std::to_string(groupsZ);
+			}
 		}
 
 		// After a kernel: the barrier (which also covers any weight-gradient kernels before it), and its profiling timestamp
@@ -557,7 +569,7 @@ namespace gpugrad
 			{
 				vkCmdWriteTimestamp(commandBuffer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, queryPool, 2 + (uint32_t)profiledDispatches.size());
 
-				profiledDispatches.push_back(shader);
+				profiledDispatches.push_back(profileDetail ? dispatchLabel : shader);
 			}
 		}
 
@@ -680,6 +692,8 @@ namespace gpugrad
 		VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
 
 		bool profiling = false;
+		bool profileDetail = false;
+		std::string dispatchLabel;	// the last kernel's, with profileDetail
 		size_t numDispatches = 0;
 
 		// Weight-gradient kernels recorded since the last barrier (DispatchWeightGradient()): what they read, and whether
