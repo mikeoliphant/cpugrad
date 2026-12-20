@@ -97,6 +97,7 @@ if (GPUGRAD_BUILD)
 	add_custom_target(gpugrad-shaders DEPENDS ${GPUGRAD_SPIRV})
 
 	set(GPUGRAD_SOURCES
+		gpugrad/GpuVulkan.h
 		gpugrad/GpuDevice.h
 		gpugrad/GpuShaders.h
 		gpugrad/GpuPipelines.h
@@ -117,12 +118,19 @@ if (GPUGRAD_BUILD)
 	add_library(gpugrad INTERFACE ${GPUGRAD_SOURCES})
 	add_dependencies(gpugrad gpugrad-shaders)
 	target_include_directories(gpugrad INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/gpugrad ${CMAKE_CURRENT_SOURCE_DIR}/cpugrad ${GPUGRAD_SPIRV_DIR})
-	target_link_libraries(gpugrad INTERFACE cpugrad Vulkan::Vulkan)
+	target_link_libraries(gpugrad INTERFACE cpugrad)
 
-	# The Vulkan loader loads only when the GPU is first used, so a program built with gpugrad still starts (and
-	# trains on the CPU) on a machine without one: GpuDevice checks for it first, and throws if it's missing.
-	# TODO: Linux and macOS still link the loader (libvulkan) normally, so such a build needs it to start at all.
-	# Loading it with dlopen (and the functions through vkGetInstanceProcAddr) would fix that.
+	# The Vulkan loader is only needed when the GPU is first used, so a program built with gpugrad still starts (and
+	# trains on the CPU) on a machine without one: GpuDevice loads it first (LoadVulkan, in GpuVulkan.h), and throws if
+	# it's missing. Windows delay-loads it; Linux opens it at run time (dlopen), so it isn't linked at all. macOS still
+	# links it normally, so a macOS build needs it to start.
+	if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+		target_include_directories(gpugrad INTERFACE ${Vulkan_INCLUDE_DIRS})
+		target_link_libraries(gpugrad INTERFACE ${CMAKE_DL_LIBS})
+	else()
+		target_link_libraries(gpugrad INTERFACE Vulkan::Vulkan)
+	endif()
+
 	if (MSVC)
 		target_link_options(gpugrad INTERFACE /DELAYLOAD:vulkan-1.dll)
 		target_link_libraries(gpugrad INTERFACE delayimp)

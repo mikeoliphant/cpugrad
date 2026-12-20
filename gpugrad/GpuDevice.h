@@ -5,7 +5,7 @@
 
 // One Vulkan device and compute queue, and device buffers
 
-#include <vulkan/vulkan.h>
+#include "GpuVulkan.h"
 
 #include "Platform.h"
 
@@ -40,7 +40,7 @@ namespace gpugrad
 		// which shares the CPU's memory bandwidth and so trains no faster than it)
 		explicit GpuDevice(bool enableValidation = false, bool discreteOnly = false)
 		{
-			CheckLoader();
+			LoadVulkan();
 
 			VkApplicationInfo appInfo{ VK_STRUCTURE_TYPE_APPLICATION_INFO };
 			appInfo.pApplicationName = "gpugrad";
@@ -206,16 +206,6 @@ namespace gpugrad
 			}
 
 			vkDestroyInstance(instance, nullptr);
-		}
-
-		// The Vulkan loader is delay-loaded on Windows (see CMakeLists.txt): check that it's there before the first
-		// call, which would otherwise end the program
-		static void CheckLoader()
-		{
-#ifdef _WIN32
-			if (LoadLibraryW(L"vulkan-1.dll") == nullptr)
-				throw std::runtime_error("no Vulkan driver found (vulkan-1.dll is missing): install or update the GPU's driver");
-#endif
 		}
 
 		static bool HasInstanceExtension(const char* extensionName)
