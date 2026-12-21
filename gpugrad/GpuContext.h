@@ -595,7 +595,9 @@ namespace gpugrad
 		}
 
 		static constexpr uint32_t MaxPushConstants = 16;
-		static constexpr uint32_t MaxProfiledDispatches = 4096;
+
+		// With the whole submit's two timestamps, 4096 queries: the most Metal allows in a pool
+		static constexpr uint32_t MaxProfiledDispatches = 4094;
 
 	private:
 		// Room for numParameters floats in blocks that each start on a multiple of alignment: no block is empty, so each
@@ -722,17 +724,19 @@ namespace gpugrad
 			barrierPending = false;
 		}
 
+		// For the kernels and transfers after it
 		void Barrier(VkPipelineStageFlags sourceStage, VkAccessFlags sourceAccess)
 		{
 			VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 			barrier.srcAccessMask = sourceAccess;
-			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 
 			// Uniform buffers hold only weights, which only transfers write
 			if (sourceStage == VK_PIPELINE_STAGE_TRANSFER_BIT)
 				barrier.dstAccessMask |= VK_ACCESS_UNIFORM_READ_BIT;
 
-			vkCmdPipelineBarrier(commandBuffer, sourceStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+			vkCmdPipelineBarrier(commandBuffer, sourceStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
+				0, nullptr, 0, nullptr);
 		}
 
 		// One reduce_partials kernel for every pending gradient. Its table, in the arena, gives each workgroup's job and
