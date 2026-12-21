@@ -34,6 +34,19 @@ namespace gpugrad
 		void* mapped = nullptr;
 	};
 
+	// What a device is, for reports and for telling whether results from an earlier run still apply
+	struct GpuDeviceInfo
+	{
+		std::string Name;
+		std::string Type;		// "discrete", "integrated", ...
+		std::string Driver;		// name and version
+		std::string VulkanVersion;
+		uint64_t MemoryBytes = 0;	// the largest device-local heap
+		uint32_t SubgroupSize = 0;
+		uint32_t UniformOffsetAlignment = 0;	// bytes
+		uint32_t MaxUniformBytes = 0;
+	};
+
 	class GpuDevice
 	{
 	public:
@@ -107,6 +120,7 @@ namespace gpugrad
 
 		VkDevice GetDevice() const { return device; }
 		const std::string& GetName() const { return name; }
+		const GpuDeviceInfo& GetInfo() const { return info; }
 		uint32_t GetSubgroupSize() const { return subgroupSize; }
 
 		// Whether a memory type has all these properties
@@ -125,6 +139,9 @@ namespace gpugrad
 		}
 
 		double GetTimestampPeriodNs() const { return timestampPeriodNs; }
+
+		// In bytes: a uniform buffer's offset must be a multiple of this
+		VkDeviceSize GetUniformOffsetAlignment() const { return uniformOffsetAlignment; }
 
 		// Whether the queue can write timestamps (for GPU timing and profiling only: training doesn't need them)
 		bool HasTimestamps() const { return hasTimestamps; }
@@ -295,6 +312,9 @@ namespace gpugrad
 
 			VkPhysicalDeviceSubgroupProperties subgroupProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
 
+			VkPhysicalDeviceDriverProperties driverProps{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES };
+			subgroupProps.pNext = &driverProps;
+
 			VkPhysicalDeviceMaintenance3Properties maintenance3Props{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES };
 			maintenance3Props.pNext = &subgroupProps;
 
@@ -308,7 +328,10 @@ namespace gpugrad
 			name = props2.properties.deviceName;
 			subgroupSize = subgroupProps.subgroupSize;
 			timestampPeriodNs = limits.timestampPeriod;
+			uniformOffsetAlignment = limits.minUniformBufferOffsetAlignment;
 			maxBufferBytes = maintenance3Props.maxMemoryAllocationSize;
+
+			SetInfo(props2.properties, driverProps);
 
 			// What the kernels use: workgroups of up to 256 threads (the FFT kernels), and two FFT buffers of
 			// (1024 + 1) complex floats in shared memory (shaders/fft.glsl)
@@ -328,6 +351,47 @@ namespace gpugrad
 
 			if (subgroupSize < 8)
 				throw std::runtime_error("Subgroups smaller than 8 aren't supported");
+		}
+
+		void SetInfo(const VkPhysicalDeviceProperties& properties, const VkPhysicalDeviceDriverProperties& driver)
+		{
+			info.Name = properties.deviceName;
+
+			switch (properties.deviceType)
+			{
+				case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:
+					info.Type = "discrete";
+					break;
+				case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU:
+					info.Type = "integrated";
+					break;
+				case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:
+					info.Type = "virtual";
+					break;
+				case VK_PHYSICAL_DEVICE_TYPE_CPU:
+					info.Type = "software";
+					break;
+				default:
+					info.Type = "other";
+					break;
+			}
+
+			info.Driver = std::string(driver.driverName) + " " + driver.driverInfo;
+			info.VulkanVersion = std::to_string(VK_API_VERSION_MAJOR(properties.apiVersion)) + "." + std::to_string(VK_API_VERSION_MINOR(properties.apiVersion)) + "." +
+				std::to_string(VK_API_VERSION_PATCH(properties.apiVersion));
+
+			info.SubgroupSize = subgroupSize;
+			info.UniformOffsetAlignment = (uint32_t)properties.limits.minUniformBufferOffsetAlignment;
+			info.MaxUniformBytes = properties.limits.maxUniformBufferRange;
+
+			VkPhysicalDeviceMemoryProperties memory;
+			vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memory);
+
+			for (uint32_t i = 0; i < memory.memoryHeapCount; i++)
+			{
+				if (memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+					info.MemoryBytes = std::max<uint64_t>(info.MemoryBytes, memory.memoryHeaps[i].size);
+			}
 		}
 
 		void CreateDevice()
@@ -415,8 +479,10 @@ namespace gpugrad
 		VkFence fence = VK_NULL_HANDLE;
 
 		std::string name;
+		GpuDeviceInfo info;
 		uint32_t subgroupSize = 0;
 		double timestampPeriodNs = 1.0;
+		VkDeviceSize uniformOffsetAlignment = 256;
 		bool hasTimestamps = false;
 		VkDeviceSize maxBufferBytes = 0;
 	};

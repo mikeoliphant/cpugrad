@@ -132,8 +132,11 @@ namespace gpugrad
 
 		GpuTrainingContext* context = output.GetContext();
 
+		const bool uniformWeights = context->BindUniformWeights(weights.offset, ConvNumWeights(InChannels, OutChannels, kernelSize, doBias),
+			mix.weights, (mix.channels > 0) ? ConvNumWeights((int)mix.channels, OutChannels, 1, mix.doBias) : 0);
+
 		context->DispatchWrites({ context->RangeOf(output), context->RangeOf(tailTo) }, "conv_forward",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail, vecIn, vecOut },
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail, vecIn, vecOut, uniformWeights },
 			push, NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -165,8 +168,10 @@ namespace gpugrad
 
 		GpuTrainingContext* context = dInput.GetContext();
 
+		const bool uniformWeights = context->BindUniformWeights(weights.offset, ConvNumWeights(InChannels, OutChannels, kernelSize, false));
+
 		context->DispatchWrites({ context->RangeOf(dInput) }, "conv_input_grad",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation, vecIn, vecOut }, push,
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation, vecIn, vecOut, uniformWeights }, push,
 			NumGroups(dInput.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 

@@ -227,6 +227,125 @@ namespace cpugrad
 				return CompareMiniBatchTrainer(input, target, trainingData.Batches());
 			}
 
+			// For choosing between the CPU workers and a mini-batch trainer: trains on the data from random weights (which
+			// are lost), on one or the other, and returns the median time of a full mini-batch and its optimizer step, in
+			// milliseconds. Runs for about the given seconds after warming up (a GPU's clocks take a while to rise). Throws
+			// what the mini-batch trainer throws.
+			double TimeMiniBatches(const T* input, const T* target, size_t numSamples, bool onWorkers, double seconds)
+			{
+				static constexpr double WarmupSeconds = 0.3;
+				static constexpr size_t MinWarmupSteps = 2;
+				static constexpr size_t MinSteps = 3;
+
+				if (!onWorkers && !miniBatchTrainer)
+					throw std::logic_error("There's no mini-batch trainer to time");
+
+				AdamOptimizerT<T>& optimizer = mainWorker->GetOptimizer();
+
+				modelBackprop->RandomizeWeights(rand);
+
+				optimizer.SetLearningRate(initialLearningRate);
+				optimizer.ResetGradients();
+
+				TrainingData trainingData(numSamples, trainingSize, modelBackprop->GetReceptiveField());
+
+				const std::vector<TrainingDataBatch>& batches = trainingData.Batches();
+				const size_t numMiniBatches = batches.size() / miniBatchSize;
+
+				if (numMiniBatches == 0)
+					throw std::invalid_argument("Timing needs at least one full mini-batch of data");
+
+				if (!onWorkers)
+					miniBatchTrainer->SetTrainingData(input, target, numSamples, batches);
+
+				WorkerPoolT<Worker> workerPool(modelTrainerWorkers);
+
+				const double lossScale = 1.0 / (double)miniBatchSize;
+
+				std::vector<double> times;
+				size_t step = 0;
+
+				auto runStep = [&]()
+				{
+					auto first = batches.begin() + ((step++ % numMiniBatches) * miniBatchSize);
+
+					const std::vector<TrainingDataBatch> miniBatch(first, first + miniBatchSize);
+
+					const Clock::time_point start = Clock::now();
+
+					if (onWorkers)
+						TrainMiniBatchOnWorkers(workerPool, miniBatch, input, target, lossScale);
+					else
+						miniBatchTrainer->TrainMiniBatch(miniBatch, input, target, lossScale, optimizer);
+
+					optimizer.ApplyGradients(1.0f);
+					optimizer.ResetGradients();
+
+					return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+				};
+
+				auto secondsSince = [](Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); };
+
+				const Clock::time_point warmupStart = Clock::now();
+
+				while ((step < MinWarmupSteps) || (secondsSince(warmupStart) < WarmupSeconds))
+					runStep();
+
+				const Clock::time_point timingStart = Clock::now();
+
+				while ((times.size() < MinSteps) || (secondsSince(timingStart) < seconds))
+					times.push_back(runStep());
+
+				return Median(times);
+			}
+
+			// The median time to validate on the data with the last numValidators workers, in milliseconds: the model's
+			// output and the training loss. (All of them validate when training on the CPU, and all but the first while a
+			// mini-batch trainer trains.)
+			double TimeValidation(const T* input, const T* target, size_t numSamples, size_t numValidators)
+			{
+				static constexpr size_t NumRuns = 3;
+
+				const size_t receptiveField = modelBackprop->GetReceptiveField();
+				const size_t firstValidator = modelTrainerWorkers.size() - numValidators;
+				const size_t lossSamples = numSamples - receptiveField;
+				const size_t numStats = lossFunction->GetNumMeanStatistics();
+
+				for (size_t w = 1; w < modelTrainerWorkers.size(); w++)
+					modelTrainerWorkers[w]->CopyWeightsFrom(mainWorker->GetOptimizer());
+
+				WorkerPoolT<Worker> workerPool(modelTrainerWorkers);
+
+				std::vector<T> output(numSamples);
+				std::vector<std::vector<double>> stats(modelTrainerWorkers.size(), std::vector<double>(numStats, 0.0));
+				std::vector<double> times;
+
+				for (size_t run = 0; run < NumRuns; run++)
+				{
+					const Clock::time_point start = Clock::now();
+
+					workerPool.Run([&](Worker& worker, size_t w)
+					{
+						if (w >= firstValidator)
+							worker.VerifyModel(input, output.data(), numSamples, w - firstValidator, numValidators);
+					});
+
+					workerPool.Run([&](Worker& worker, size_t w)
+					{
+						if (w < firstValidator)
+							return;
+
+						if (numStats > 0)
+							worker.GetLoss().AccumulateMeanStatistics(output.data() + receptiveField, target + receptiveField, lossSamples, w - firstValidator, numValidators, stats[w].data());
+						else if (w == firstValidator)
+							worker.GetLoss().GetMeanLoss(output.data() + receptiveField, target + receptiveField, lossSamples);
+					});
+
+					times.push_back(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+				}
+
+				return Median(times);
+			}
 
 			const LossSpec& GetLossSpec() const
 			{
@@ -599,6 +718,13 @@ namespace cpugrad
 				double ThreadBack = 0;
 				bool Overlapped = false;	// validated while the next epoch trained, so Verify isn't part of Epoch
 			};
+
+			static double Median(std::vector<double> values)
+			{
+				std::sort(values.begin(), values.end());
+
+				return values[values.size() / 2];
+			}
 
 			// Forward, loss and backward for a mini-batch on the CPU workers (a batch each, in turn), adding up the weight
 			// gradients in the main worker's optimizer

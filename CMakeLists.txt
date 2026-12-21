@@ -86,7 +86,7 @@ if (GPUGRAD_BUILD)
 		add_custom_command(
 			OUTPUT ${output}
 			COMMAND ${Vulkan_GLSLC_EXECUTABLE} --target-env=vulkan1.2 -O -mfmt=num -I ${GPUGRAD_SHADER_DIR} -o ${output} ${source}
-			DEPENDS ${source} ${GPUGRAD_SHADER_DIR}/common.glsl ${GPUGRAD_SHADER_DIR}/fft.glsl
+			DEPENDS ${source} ${GPUGRAD_SHADER_DIR}/common.glsl ${GPUGRAD_SHADER_DIR}/weights.glsl ${GPUGRAD_SHADER_DIR}/fft.glsl
 			COMMENT "Compiling ${shader}.comp")
 
 		list(APPEND GPUGRAD_SPIRV ${output})
