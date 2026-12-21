@@ -56,19 +56,20 @@ namespace gpugrad
 	{
 	public:
 		// All memory is in one storage buffer: parameters first (numParameters floats at most, in all), then the arena.
-		// Offsets are in floats. Parameter blocks start on 4 floats (for kernels that read them as vec4s), and the arena
-		// on 16.
+		// Offsets are in floats. Parameter blocks start on 4 floats (for kernels that read them as vec4s) or, if it's more,
+		// where the device can bind a uniform buffer, and the arena on 16.
 		GpuTrainingContext(GpuDevice& device, size_t numWindows, size_t numParameters, size_t arenaCapacity) :
 			device(device),
 			numWindows(numWindows),
-			parameterCapacity(ParameterCapacity(numParameters)),
+			parameterAlignment(std::max<size_t>(4, device.GetUniformOffsetAlignment() / sizeof(float))),
+			parameterCapacity(ParameterCapacity(numParameters, parameterAlignment)),
 			arena(this, (uint32_t)parameterCapacity, arenaCapacity, numWindows)
 		{
 			const VkDeviceSize bytes = (parameterCapacity + arenaCapacity) * sizeof(float);
 
 			CheckBufferSize(bytes, "training");
 
-			memory = device.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+			memory = device.CreateBuffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
 				VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
 			// Cached: uncached (write-combined) memory reads back very slowly. A device without a cached coherent type
@@ -121,6 +122,11 @@ namespace gpugrad
 		GpuTrainingContext(const GpuTrainingContext&) = delete;
 		GpuTrainingContext& operator=(const GpuTrainingContext&) = delete;
 
+		const GpuDevice& GetDevice() const
+		{
+			return device;
+		}
+
 		size_t GetNumWindows() const
 		{
 			return numWindows;
@@ -143,6 +149,16 @@ namespace gpugrad
 			fullBarriers = full;
 		}
 
+		// Whether the convolution kernels read their weights from uniform buffers rather than the storage buffer, where
+		// they fit. The results are the same but for rounding; which is faster depends on the GPU. Not while recording.
+		void SetUniformWeights(bool uniform)
+		{
+			uniformWeights = uniform;
+
+			// What was recorded reads them the other way
+			recording = Recording::None;
+		}
+
 		GpuArena& GetBufferArena()
 		{
 			return arena;
@@ -152,7 +168,7 @@ namespace gpugrad
 
 		GpuParameters AllocateParameters(size_t count)
 		{
-			parameterSize = (parameterSize + 3) & ~(size_t)3;
+			parameterSize = (parameterSize + parameterAlignment - 1) & ~(parameterAlignment - 1);
 
 			if ((parameterSize + count) > parameterCapacity)
 				throw std::runtime_error("GPU parameter memory is full");
@@ -389,6 +405,9 @@ namespace gpugrad
 			VkDescriptorSet descriptorSet = pipelines->GetDescriptorSet();
 
 			vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines->GetLayout(), 0, 1, &descriptorSet, 0, nullptr);
+
+			// The convolution kernels need something bound even when they don't read it
+			BindUniforms(0, 0);
 		}
 
 		// Records one kernel, then a barrier so the next kernel sees its results. The push constants are the kernel's
@@ -482,6 +501,21 @@ namespace gpugrad
 			vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
 		}
 
+		// For the next kernel: binds its weights, and its mix-in's, as uniform buffers (shaders/weights.glsl). Returns
+		// false if it should read them from the storage buffer instead: SetUniformWeights() is off, or they don't fit.
+		bool BindUniformWeights(uint32_t weights, size_t numWeights, uint32_t mixWeights = 0, size_t numMixWeights = 0)
+		{
+			if (!uniformWeights || (numWeights > MaxUniformWeights) || (numMixWeights > MaxUniformWeights))
+				return false;
+
+			if (((weights % parameterAlignment) != 0) || ((mixWeights % parameterAlignment) != 0))
+				return false;
+
+			BindUniforms(weights, mixWeights);
+
+			return true;
+		}
+
 		// Runs what was recorded and waits. Returns the GPU time in microseconds (0 without timestamps).
 		double Submit()
 		{
@@ -566,14 +600,26 @@ namespace gpugrad
 		}
 
 		static constexpr uint32_t MaxPushConstants = 16;
-		static constexpr uint32_t MaxProfiledDispatches = 4096;
+
+		// With the whole submit's two timestamps, 4096 queries: the most Metal allows in a pool
+		static constexpr uint32_t MaxProfiledDispatches = 4094;
 
 	private:
-		// Room for numParameters floats in blocks that each start on 4 floats: no block is empty, so each pads at most 3
-		// floats (no more than 3 * numParameters in all). Rounded up to 16, where the arena starts.
-		static size_t ParameterCapacity(size_t numParameters)
+		// Room for numParameters floats in blocks that each start on a multiple of alignment: no block is empty, so each
+		// takes at most alignment floats per parameter. Rounded up to 16, where the arena starts.
+		static size_t ParameterCapacity(size_t numParameters, size_t alignment)
 		{
-			return ((4 * numParameters) + 15) & ~(size_t)15;
+			return ((alignment * numParameters) + 15) & ~(size_t)15;
+		}
+
+		// Offsets in floats, multiples of parameterAlignment
+		void BindUniforms(uint32_t weights, uint32_t mixWeights)
+		{
+			const uint32_t offsets[GpuPipelines::NumUniforms] = { weights * (uint32_t)sizeof(float), mixWeights * (uint32_t)sizeof(float) };
+
+			VkDescriptorSet descriptorSet = pipelines->GetUniformDescriptorSet();
+
+			vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelines->GetLayout(), 1, 1, &descriptorSet, GpuPipelines::NumUniforms, offsets);
 		}
 
 		// After a submit: totals each profiled kernel's time. Returns the GPU time in microseconds (0 without timestamps).
@@ -683,13 +729,19 @@ namespace gpugrad
 			barrierPending = false;
 		}
 
+		// For the kernels and transfers after it
 		void Barrier(VkPipelineStageFlags sourceStage, VkAccessFlags sourceAccess)
 		{
 			VkMemoryBarrier barrier{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
 			barrier.srcAccessMask = sourceAccess;
-			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+			barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
 
-			vkCmdPipelineBarrier(commandBuffer, sourceStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+			// Uniform buffers hold only weights, which only transfers write
+			if (sourceStage == VK_PIPELINE_STAGE_TRANSFER_BIT)
+				barrier.dstAccessMask |= VK_ACCESS_UNIFORM_READ_BIT;
+
+			vkCmdPipelineBarrier(commandBuffer, sourceStage, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &barrier,
+				0, nullptr, 0, nullptr);
 		}
 
 		// One reduce_partials kernel for every pending gradient. Its table, in the arena, gives each workgroup's job and
@@ -768,6 +820,7 @@ namespace gpugrad
 		GpuDevice& device;
 		size_t numWindows;
 
+		size_t parameterAlignment;	// of each block, in floats (a power of 2)
 		size_t parameterCapacity;
 		size_t parameterSize = 0;
 		bool parametersChanged = false;
@@ -807,6 +860,7 @@ namespace gpugrad
 		std::vector<GpuRange> deferredReads;
 		bool barrierPending = false;
 		bool fullBarriers = false;
+		bool uniformWeights = false;
 
 		struct GradientReduce
 		{

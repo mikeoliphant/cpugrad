@@ -26,13 +26,17 @@ namespace gpugrad
 	// than quarters (64): 12 vs 19 ms a step.
 	constexpr uint32_t WeightGradMaxSums = 128;
 
+	// The same for RADV, which puts arrays of more than 64 floats (256 bytes) in memory if they're indexed in a loop it
+	// doesn't unroll, however many registers are free
+	constexpr uint32_t WeightGradMaxSumsRadv = 64;
+
 	// The output channels each workgroup of the weight-gradient kernel does: OUT_TILE in conv_weight_grad.comp. The
-	// largest divisor of outChannels that keeps the sums to WeightGradMaxSums (all of them at 8 x 8 and smaller).
-	inline uint32_t WeightGradOutTile(uint32_t inChannels, uint32_t outChannels)
+	// largest divisor of outChannels that keeps the weight sums to maxSums.
+	inline uint32_t WeightGradOutTile(uint32_t inChannels, uint32_t outChannels, uint32_t maxSums)
 	{
 		uint32_t tile = outChannels;
 
-		while ((tile > 1) && ((outChannels % tile != 0) || (tile * inChannels > WeightGradMaxSums)))
+		while ((tile > 1) && ((outChannels % tile != 0) || (tile * inChannels > maxSums)))
 			tile--;
 
 		return tile;
@@ -132,8 +136,11 @@ namespace gpugrad
 
 		GpuTrainingContext* context = output.GetContext();
 
+		const bool uniformWeights = context->BindUniformWeights(weights.offset, ConvNumWeights(InChannels, OutChannels, kernelSize, doBias),
+			mix.weights, (mix.channels > 0) ? ConvNumWeights((int)mix.channels, OutChannels, 1, mix.doBias) : 0);
+
 		context->DispatchWrites({ context->RangeOf(output), context->RangeOf(tailTo) }, "conv_forward",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail, vecIn, vecOut },
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, accumulate, add, mix.channels, mix.doBias, (uint32_t)activation, tail, vecIn, vecOut, uniformWeights },
 			push, NumGroups(output.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -165,8 +172,10 @@ namespace gpugrad
 
 		GpuTrainingContext* context = dInput.GetContext();
 
+		const bool uniformWeights = context->BindUniformWeights(weights.offset, ConvNumWeights(InChannels, OutChannels, kernelSize, false));
+
 		context->DispatchWrites({ context->RangeOf(dInput) }, "conv_input_grad",
-			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation, vecIn, vecOut }, push,
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, accumulate, add, (uint32_t)activation, vecIn, vecOut, uniformWeights }, push,
 			NumGroups(dInput.GetNumCols()), (uint32_t)context->GetNumWindows());
 	}
 
@@ -179,7 +188,7 @@ namespace gpugrad
 		GpuTrainingContext* context = dOutput.GetContext();
 
 		const uint32_t numWindows = (uint32_t)context->GetNumWindows();
-		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels);
+		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels, context->GetDevice().IsRadv() ? WeightGradMaxSumsRadv : WeightGradMaxSums);
 		const uint32_t numTiles = OutChannels / outTile;
 		const uint32_t samplesPerThread = WeightGradSamplesPerThread(dOutput.GetNumCols(), numWindows, (uint32_t)kernelSize * numTiles,
 			outTile * InChannels);

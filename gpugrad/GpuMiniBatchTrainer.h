@@ -74,6 +74,10 @@ namespace gpugrad
 			// A barrier after every kernel, for checking whether a wrong result comes from a missing barrier
 			if (const char* fullBarriers = std::getenv("CPUGRAD_GPU_FULL_BARRIERS"))
 				context.SetFullBarriers(std::atoi(fullBarriers) != 0);
+
+			// The convolution weights in uniform buffers, for comparing
+			if (const char* uniformWeights = std::getenv("CPUGRAD_GPU_UNIFORM_WEIGHTS"))
+				context.SetUniformWeights(std::atoi(uniformWeights) != 0);
 		}
 
 		~GpuMiniBatchTrainerT() override
@@ -85,6 +89,34 @@ namespace gpugrad
 		std::string GetDescription() override
 		{
 			return "GPU (" + device.GetName() + ")";
+		}
+
+		const GpuDeviceInfo& GetDeviceInfo() const
+		{
+			return device.GetInfo();
+		}
+
+		// See GpuTrainingContext::SetUniformWeights()
+		void SetUniformWeights(bool uniform)
+		{
+			context.SetUniformWeights(uniform);
+		}
+
+		// Times every kernel from the next step, with a barrier after each (so none overlap, and steps are slower), or
+		// stops. The times start from zero.
+		void SetKernelTiming(bool enable)
+		{
+			context.SetProfiling(enable);
+			context.SetFullBarriers(enable);
+			context.ResetKernelTimes();
+
+			recordedStep.reset();
+		}
+
+		// By kernel, in all since SetKernelTiming(). Empty if the device has no timestamps.
+		const std::map<std::string, GpuTrainingContext::KernelTime>& GetKernelTimes() const
+		{
+			return context.GetKernelTimes();
 		}
 
 		// A loss of MSE terms and at most one MR-STFT term that the GPU supports runs on the GPU. For the others,

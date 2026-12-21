@@ -21,6 +21,9 @@ layout(constant_id = 5) const bool ADD = false;			// add the addend
 layout(constant_id = 6) const uint ACTIVATION = 0;		// 0 none, 1 LeakyReLU (ConvActivation in GpuConvKernels.h)
 layout(constant_id = 7) const bool VEC_IN = false;		// read and write [in] columns as vec4s (IN and their offsets are multiples of 4)
 layout(constant_id = 8) const bool VEC_OUT = false;		// read dOutput and the weights' [out] rows as vec4s (OUT and their offsets are)
+layout(constant_id = 9) const bool UNIFORM_WEIGHTS = false;	// read the weights from a uniform buffer
+
+#include "weights.glsl"
 
 layout(push_constant) uniform Push
 {
@@ -104,7 +107,7 @@ void main()
 				// The same sum, in the same order, as the scalar loop
 				for (uint o = 0; o < OUT; o += 4)
 				{
-					const vec4 w = LoadReadOnly4(p.weights + (k * IN + i) * OUT + o);
+					const vec4 w = LoadWeight4(p.weights, (k * IN + i) * OUT + o);
 
 					grads[i] += w.x * dOut[o];
 					grads[i] += w.y * dOut[o + 1];
@@ -115,7 +118,7 @@ void main()
 			else
 			{
 				for (uint o = 0; o < OUT; o++)
-					grads[i] += LoadReadOnly(p.weights + (k * IN + i) * OUT + o) * dOut[o];
+					grads[i] += LoadWeight(p.weights, (k * IN + i) * OUT + o) * dOut[o];
 			}
 		}
 	}

@@ -56,10 +56,16 @@ void main()
 
 	const bool doBias = HAS_BIAS && (k == 0);
 
-	float sums[NUM_SUMS];
+	// Two arrays, to keep each small: RADV puts arrays of more than 64 floats in memory (see WeightGradMaxSumsRadv in
+	// GpuConvKernels.h)
+	float sums[TILE_WEIGHTS];
+	float biasSums[OUT_TILE];
 
-	for (uint j = 0; j < NUM_SUMS; j++)
+	for (uint j = 0; j < TILE_WEIGHTS; j++)
 		sums[j] = 0.0;
+
+	for (uint o = 0; o < OUT_TILE; o++)
+		biasSums[o] = 0.0;
 
 	const uint inBase = p.inOffset + window * p.inStride;
 	const uint dOutBase = p.dOutOffset + window * p.dOutStride;
@@ -86,16 +92,24 @@ void main()
 				sums[i * OUT_TILE + o] += dOut[o] * x[i];
 
 			if (doBias)
-				sums[TILE_WEIGHTS + o] += dOut[o];
+				biasSums[o] += dOut[o];
 		}
 	}
 
-	for (uint j = 0; j < NUM_SUMS; j++)
+	for (uint j = 0; j < TILE_WEIGHTS; j++)
 	{
 		const float total = subgroupAdd(sums[j]);
 
 		if (subgroupElect())
 			subgroupSums[gl_SubgroupID * NUM_SUMS + j] = total;
+	}
+
+	for (uint o = 0; o < OUT_TILE; o++)
+	{
+		const float total = subgroupAdd(biasSums[o]);
+
+		if (subgroupElect())
+			subgroupSums[gl_SubgroupID * NUM_SUMS + TILE_WEIGHTS + o] = total;
 	}
 
 	barrier();
