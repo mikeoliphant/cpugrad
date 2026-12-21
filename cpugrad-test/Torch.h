@@ -8,6 +8,7 @@
 #include <fstream>
 #include <vector>
 #include <cmath>
+#include <numbers>
 #include <numeric>
 #include <iomanip>
 
@@ -20,6 +21,21 @@ std::vector<float> TensorToVector(const torch::Tensor& tensor)
     std::vector<float> vec(cpuTensor.data_ptr<float>(), cpuTensor.data_ptr<float>() + cpuTensor.numel());
 
     return vec;
+}
+
+// A periodic Hann window, with its values rounded to float in the same way as cpugrad's. The rounding is tiny, but it's most
+// of what's in nearly silent bins, and the log magnitude's gradient is largest in those: with a double window here, the
+// gradients differ by 10% on the test signals.
+torch::Tensor MakeHannWindow(int64_t size)
+{
+    auto window = torch::zeros(size, torch::TensorOptions().dtype(torch::kFloat64));
+
+    for (int64_t i = 0; i < size; i++)
+    {
+        window[i] = (double)(0.5f * (1.0f - std::cos(2.0f * std::numbers::pi_v<float> * (float)i / (float)size)));
+    }
+
+    return window;
 }
 
 // Helper to write a 1D tensor to a flat comma-separated CSV text file
@@ -57,9 +73,7 @@ struct STFTLoss
     STFTLoss(int64_t fft, int64_t hop, int64_t win) :
         fft_size(fft), hop_size(hop), win_length(win)
     {
-        // Exact Scipy periodic window calculation formula 
-        auto n = torch::arange(win_length, torch::TensorOptions().dtype(torch::kFloat));
-        window = 0.5 - 0.5 * torch::cos(2.0 * M_PI * n / static_cast<double>(win_length));
+        window = MakeHannWindow(win_length);
     }
 
     void SetWeights(float sc = 1.0, float log_mag = 1.0, float lin_mag = 0.0)
@@ -102,7 +116,7 @@ struct STFTLoss
         auto x_mag = torch::sqrt(torch::clamp((x_real.pow(2) + x_imag.pow(2)), eps));
         auto y_mag = torch::sqrt(torch::clamp((y_real.pow(2) + y_imag.pow(2)), eps));
 
-        torch::Tensor loss = torch::zeros({}, torch::kFloat);
+        torch::Tensor loss = torch::zeros({}, torch::kFloat64);
 
         // 4. Spectral Convergence (SC) Loss using true Frobenius matrix dimensions
         if (w_sc > 0.0) {
@@ -160,7 +174,7 @@ struct MultiResolutionSTFTLoss
 
     auto GetLossTensor(const torch::Tensor& outputTensor, const torch::Tensor& targetTensor)
     {
-        torch::Tensor total_loss = torch::zeros({}, torch::kFloat);
+        torch::Tensor total_loss = torch::zeros({}, torch::kFloat64);
 
         for (auto& stft_loss : stft_losses)
         {
@@ -175,16 +189,12 @@ struct MultiResolutionSTFTLoss
 
     double GetMeanLoss(const torch::Tensor& outputSignal, const torch::Tensor& targetSignal)
     {
-        float loss;
-
         auto targetTensor = targetSignal.view({ 1, 1, -1 });
         auto outputTensor = outputSignal.view({ 1, 1, -1 }).clone();
 
         auto lossTensor = GetLossTensor(outputTensor, targetTensor);
 
-        loss = static_cast<double>(lossTensor.item<float>());
-
-        return static_cast<double>(loss);
+        return lossTensor.item<double>();
     }
 
     std::vector<float> GetLossGradient(const torch::Tensor& outputSignal, const torch::Tensor& targetSignal)

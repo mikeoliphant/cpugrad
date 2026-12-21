@@ -159,7 +159,7 @@ namespace cpugrad
 
 				for (size_t w = 0; w < numThreads; w++)
 				{
-					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreIds[w], trainingSize, createModel()));
+					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreIds[w], createModel()));
 				}
 
 				mainWorker = modelTrainerWorkers[0].get();
@@ -863,11 +863,10 @@ namespace cpugrad
 	class TrainerWorkerT : public TrainingContextT<T>
 	{
 		public:
-			TrainerWorkerT(uint32_t coreID, size_t trainingSize, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
+			TrainerWorkerT(uint32_t coreID, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
 				coreID(coreID),
 				modelBackprop(std::move(model)),
-				optimizer(),
-				bufferArena(modelBackprop->GetMaxScratchBufferSize(trainingSize))
+				optimizer()
 			{
 				this->modelBackprop->SetTrainingContext(static_cast<TrainingContextT<T>*>(this));
 			}

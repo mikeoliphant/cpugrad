@@ -77,11 +77,6 @@ namespace cpugrad
 				return numWeights;
 			}
 
-			size_t GetMaxScratchBufferSize(size_t inputBufferSize) override
-			{
-				return inputBufferSize + GetReceptiveField();	// only the trainer's own
-			}
-
 			void RandomizeWeights(std::mt19937& rand) override
 			{
 				for (auto& module : modules)

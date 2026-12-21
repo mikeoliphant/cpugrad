@@ -39,7 +39,7 @@ public:
 	std::vector<Block> blocks;
 
 private:
-	BatchBufferArenaT<double> arena{ 1 };	// graphs don't use scratch buffers
+	BatchBufferArenaT<double> arena;
 };
 
 static bool Report(const std::string& name, bool passed, const std::string& details)

@@ -51,14 +51,6 @@ namespace gpugrad
 			return 0;
 		}
 
-		// Not used on the GPU (the arena is sized up front), but models written for both backends override it
-		virtual size_t GetMaxScratchBufferSize(size_t inputBufferSize)
-		{
-			(void)inputBufferSize;
-
-			return 0;
-		}
-
 		virtual size_t GetNumFeatures()
 		{
 			return InChannels;

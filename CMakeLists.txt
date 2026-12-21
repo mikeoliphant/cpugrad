@@ -7,6 +7,15 @@ set(CMAKE_CXX_STANDARD 20)
 
 project(cpugrad VERSION 0.0.1)
 
+# Only by default when cpugrad is built on its own, not as part of another project
+if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+	set(CPUGRAD_TOP_LEVEL ON)
+else()
+	set(CPUGRAD_TOP_LEVEL OFF)
+endif()
+
+option(CPUGRAD_BUILD_TESTS "Build the cpugrad test programs" ${CPUGRAD_TOP_LEVEL})
+
 set(BUILD_NAMCORE OFF CACHE BOOL "") 
 set(BUILD_RTNEURAL OFF CACHE BOOL "") 
 
@@ -40,7 +49,10 @@ set(SOURCES
 
 # Header-only
 add_library(cpugrad INTERFACE ${SOURCES})
-target_include_directories(cpugrad INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/deps/NeuralAudio/NeuralAudio)
+target_compile_features(cpugrad INTERFACE cxx_std_20)
+
+# cpugrad's own folder has to come first: NeuralAudio has headers with the same names (Dense.h, Conv1D.h, Activation.h)
+target_include_directories(cpugrad INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/cpugrad ${CMAKE_CURRENT_SOURCE_DIR}/deps/NeuralAudio/NeuralAudio)
 
 # AudioDsp, for FFTs, comes with NeuralAudio
 target_link_libraries(cpugrad INTERFACE NeuralAudio)
@@ -144,4 +156,6 @@ if (GPUGRAD_BUILD)
 	source_group(gpugrad FILES ${GPUGRAD_SOURCES})
 endif()
 
-add_subdirectory(cpugrad-test cpugrad-test)
+if (CPUGRAD_BUILD_TESTS)
+	add_subdirectory(cpugrad-test cpugrad-test)
+endif()

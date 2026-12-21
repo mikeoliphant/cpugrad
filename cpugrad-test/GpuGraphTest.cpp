@@ -38,7 +38,7 @@ public:
 	std::vector<std::pair<float*, size_t>> blocks;
 
 private:
-	BatchBufferArenaT<float> arena{ 1 };	// graphs don't use scratch buffers
+	BatchBufferArenaT<float> arena;
 };
 
 struct Data
