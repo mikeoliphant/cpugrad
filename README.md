@@ -65,21 +65,21 @@ using Backend = CpuBackendT<float>;
 class GraphNetwork : public GraphModelT<Backend, 1, 1>
 {
 public:
-	GraphNetwork()
-	{
-		AddModules(conv, dense);	// the modules that have weights
-	}
+    GraphNetwork()
+    {
+        AddModules(conv, dense);  // the modules that have weights
+    }
 
 protected:
-	ValueT<Backend, 1> Build(const ValueT<Backend, 1>& input) override
-	{
-		return dense(activation(conv(input)));
-	}
+    ValueT<Backend, 1> Build(const ValueT<Backend, 1>& input) override
+    {
+        return dense(activation(conv(input)));
+    }
 
 private:
-	GraphModuleT<Backend::Conv1D<1, 8, 2, true, 1>> conv;	// kernel size 2, with bias, dilation 1
-	GraphModuleT<Backend::Activation<8>> activation{ ActivationType::LeakyReLU };
-	GraphModuleT<Backend::Dense<8, 1, true>> dense;
+    GraphModuleT<Backend::Conv1D<1, 8, 2, true, 1>> conv;  // kernel size 2, with bias, dilation 1
+    GraphModuleT<Backend::Activation<8>> activation{ ActivationType::LeakyReLU };
+    GraphModuleT<Backend::Dense<8, 1, true>> dense;
 };
 ```
 
@@ -97,75 +97,75 @@ using namespace cpugrad;
 class HandWrittenNetwork : public BackpropModelT<float, 1, 1>
 {
 public:
-	void Forward(const ChannelRowSpan<float, 1>& input, const ChannelRowSpan<float, 1>& output) override
-	{
-		// Kept for the backward pass
-		trainingContext->GetBufferArena().GetBuffer(hidden, output.GetNumCols());
+    void Forward(const ChannelRowSpan<float, 1>& input, const ChannelRowSpan<float, 1>& output) override
+    {
+        // Kept for the backward pass
+        trainingContext->GetBufferArena().GetBuffer(hidden, output.GetNumCols());
 
-		hidden.SetZero();	// convolutions add to their output
-		conv.Forward(input, hidden);
+        hidden.SetZero();  // convolutions add to their output
+        conv.Forward(input, hidden);
 
-		activation.Forward(hidden, hidden);
+        activation.Forward(hidden, hidden);
 
-		dense.Forward(hidden, output);
-	}
+        dense.Forward(hidden, output);
+    }
 
-	void Backward(const ChannelRowSpan<float, 1>& input, const ChannelRowSpan<float, 1>& dOutput, const ChannelRowSpan<float, 1>& dInput) override
-	{
-		auto dHidden = trainingContext->GetBufferArena().GetScratchBuffer<8>(dOutput.GetNumCols());
+    void Backward(const ChannelRowSpan<float, 1>& input, const ChannelRowSpan<float, 1>& dOutput, const ChannelRowSpan<float, 1>& dInput) override
+    {
+        auto dHidden = trainingContext->GetBufferArena().GetScratchBuffer<8>(dOutput.GetNumCols());
 
-		dense.Backward(hidden, dOutput, dHidden);
+        dense.Backward(hidden, dOutput, dHidden);
 
-		activation.BackwardFromOutput(hidden, dHidden, dHidden);
+        activation.BackwardFromOutput(hidden, dHidden, dHidden);
 
-		dInput.SetZero();
-		conv.Backward(input, dHidden, dInput);
+        dInput.SetZero();
+        conv.Backward(input, dHidden, dInput);
 
-		trainingContext->GetBufferArena().FreeScratchBuffer(dHidden);
-	}
+        trainingContext->GetBufferArena().FreeScratchBuffer(dHidden);
+    }
 
-	size_t GetReceptiveField() override
-	{
-		return conv.GetReceptiveField();
-	}
+    size_t GetReceptiveField() override
+    {
+        return conv.GetReceptiveField();
+    }
 
-	size_t GetNumWeights() override
-	{
-		return conv.GetNumWeights() + dense.GetNumWeights();
-	}
+    size_t GetNumWeights() override
+    {
+        return conv.GetNumWeights() + dense.GetNumWeights();
+    }
 
-	void RandomizeWeights(std::mt19937& rand) override
-	{
-		conv.RandomizeWeights(rand);
-		dense.RandomizeWeights(rand);
-	}
+    void RandomizeWeights(std::mt19937& rand) override
+    {
+        conv.RandomizeWeights(rand);
+        dense.RandomizeWeights(rand);
+    }
 
-	void SetWeights(std::vector<float>::iterator& inWeights) override
-	{
-		conv.SetWeights(inWeights);
-		dense.SetWeights(inWeights);
-	}
+    void SetWeights(std::vector<float>::iterator& inWeights) override
+    {
+        conv.SetWeights(inWeights);
+        dense.SetWeights(inWeights);
+    }
 
-	void GetWeights(std::vector<float>::iterator& outWeights) override
-	{
-		conv.GetWeights(outWeights);
-		dense.GetWeights(outWeights);
-	}
+    void GetWeights(std::vector<float>::iterator& outWeights) override
+    {
+        conv.GetWeights(outWeights);
+        dense.GetWeights(outWeights);
+    }
 
-	void SetTrainingContext(TrainingContextT<float>* context) override
-	{
-		BackpropModelT<float, 1, 1>::SetTrainingContext(context);
+    void SetTrainingContext(TrainingContextT<float>* context) override
+    {
+        BackpropModelT<float, 1, 1>::SetTrainingContext(context);
 
-		conv.SetTrainingContext(context);
-		dense.SetTrainingContext(context);
-	}
+        conv.SetTrainingContext(context);
+        dense.SetTrainingContext(context);
+    }
 
 private:
-	Conv1DBackpropT<float, 1, 8, 2, true, 1> conv;	// kernel size 2, with bias, dilation 1
-	LeakyReLUT<float, 8> activation;
-	DenseBackpropT<float, 8, 1, true> dense;
+    Conv1DBackpropT<float, 1, 8, 2, true, 1> conv;  // kernel size 2, with bias, dilation 1
+    LeakyReLUT<float, 8> activation;
+    DenseBackpropT<float, 8, 1, true> dense;
 
-	ChannelBufferDynamic<float, 8> hidden;
+    ChannelBufferDynamic<float, 8> hidden;
 };
 ```
 
@@ -182,22 +182,22 @@ Both are trained in the same way. This teaches the network the XOR of each sampl
 
 int main()
 {
-	std::mt19937 rand(123);
+    std::mt19937 rand(123);
 
-	// Random samples of 1 and -1, and the XOR of each one with the sample before it
-	auto data = DataGen(rand).GenerateXOR(1, 48000 * 10);
+    // Random samples of 1 and -1, and the XOR of each one with the sample before it
+    auto data = DataGen(rand).GenerateXOR(1, 48000 * 10);
 
-	ModelTrainerT<float, GraphNetwork> trainer;	// or HandWrittenNetwork
+    ModelTrainerT<float, GraphNetwork> trainer;  // or HandWrittenNetwork
 
-	trainer.SetMaxEpochs(100);
-	trainer.SetLearningRate(0.02f);
-	trainer.Train(data);
+    trainer.SetMaxEpochs(100);
+    trainer.SetLearningRate(0.02f);
+    trainer.Train(data);
 
-	std::cout << "Best ESR: " << trainer.GetBestLoss() << std::endl;	// the error, relative to the target's energy
+    std::cout << "Best ESR: " << trainer.GetBestLoss() << std::endl;  // the error, relative to the target's energy
 
-	std::vector<float> weights = trainer.GetBestWeights();
+    std::vector<float> weights = trainer.GetBestWeights();
 
-	return 0;
+    return 0;
 }
 ```
 
