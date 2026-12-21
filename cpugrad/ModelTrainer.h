@@ -159,7 +159,10 @@ namespace cpugrad
 
 				for (size_t w = 0; w < numThreads; w++)
 				{
-					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreIds[w], trainingSize, createModel()));
+					// Threads beyond the number of physical cores aren't pinned, so the system can run them wherever there's room
+					const std::optional<uint32_t> coreID = (w < coreIds.size()) ? std::optional<uint32_t>(coreIds[w]) : std::nullopt;
+
+					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreID, trainingSize, createModel()));
 				}
 
 				mainWorker = modelTrainerWorkers[0].get();
@@ -989,7 +992,8 @@ namespace cpugrad
 	class TrainerWorkerT : public TrainingContextT<T>
 	{
 		public:
-			TrainerWorkerT(uint32_t coreID, size_t trainingSize, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
+			// coreID: the core to pin the worker's thread to, or none to leave it unpinned
+			TrainerWorkerT(std::optional<uint32_t> coreID, size_t trainingSize, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
 				coreID(coreID),
 				modelBackprop(std::move(model)),
 				optimizer(),
@@ -1077,7 +1081,9 @@ namespace cpugrad
 
 			void PinThread()
 			{
-				ThreadAffinityManager::PinCurrentThread(coreID);
+				if (coreID)
+					ThreadAffinityManager::PinCurrentThread(*coreID);
+
 				//ThreadAffinityManager::SetHighPerformancePriority();
 			}
 
@@ -1248,7 +1254,7 @@ namespace cpugrad
 		private:
 			static constexpr size_t VerifyChunkSize = 8192;
 
-			uint32_t coreID;
+			std::optional<uint32_t> coreID;
 			std::vector<TrainingDataBatch> batches;
 			std::unique_ptr<ModelType> modelBackprop;
 			std::unique_ptr<LossT<T>> lossFunction;
