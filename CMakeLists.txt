@@ -19,6 +19,13 @@ set(SOURCES
 	cpugrad/Dense.h
 	cpugrad/Conv1D.h
 	cpugrad/CpuBackend.h
+	cpugrad/Graph.h
+	cpugrad/GraphStep.h
+	cpugrad/GraphFusion.h
+	cpugrad/GraphPlan.h
+	cpugrad/GraphOps.h
+	cpugrad/GraphModel.h
+	cpugrad/GraphCpu.h
 	cpugrad/FftConv1D.h
 	cpugrad/ImpulseResponse.h
 	cpugrad/PaddedWeights.h
@@ -109,6 +116,7 @@ if (GPUGRAD_BUILD)
 		gpugrad/GpuDense.h
 		gpugrad/GpuActivation.h
 		gpugrad/GpuBackend.h
+		gpugrad/GpuGraph.h
 		gpugrad/GpuMrStft.h
 		gpugrad/GpuMiniBatchTrainer.h)
 

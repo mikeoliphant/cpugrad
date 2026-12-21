@@ -112,6 +112,17 @@ namespace gpugrad
 			AddConvWeightGradients(context, weights, dWeights, InChannels, OutChannels, KernelSize, DoBias);
 		}
 
+		// For kernels that do more than this module's own (graphs)
+		const GpuParameters& GetParameters() const
+		{
+			return weights;
+		}
+
+		const GpuParameters& GetParameterGradients() const
+		{
+			return dWeights;
+		}
+
 	private:
 		GpuParameters weights;
 		GpuParameters dWeights;

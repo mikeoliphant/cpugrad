@@ -31,3 +31,14 @@ target_include_directories(cpugrad-test PUBLIC ../deps/NeuralAudio/NeuralAudio)
 add_executable(fft-conv-test FftConvTest.cpp)
 target_link_libraries(fft-conv-test PRIVATE cpugrad)
 target_include_directories(fft-conv-test PRIVATE ../cpugrad)
+
+# Checks graph models: gradients against numerical ones, and which steps are fused
+add_executable(graph-test GraphTest.cpp GraphTestModels.h)
+target_link_libraries(graph-test PRIVATE cpugrad)
+target_include_directories(graph-test PRIVATE ../cpugrad)
+
+# The same models on the GPU, against the CPU
+if (TARGET gpugrad)
+	add_executable(gpu-graph-test GpuGraphTest.cpp GraphTestModels.h)
+	target_link_libraries(gpu-graph-test PRIVATE gpugrad)
+endif()
