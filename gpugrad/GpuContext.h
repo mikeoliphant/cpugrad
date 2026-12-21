@@ -122,6 +122,11 @@ namespace gpugrad
 		GpuTrainingContext(const GpuTrainingContext&) = delete;
 		GpuTrainingContext& operator=(const GpuTrainingContext&) = delete;
 
+		const GpuDevice& GetDevice() const
+		{
+			return device;
+		}
+
 		size_t GetNumWindows() const
 		{
 			return numWindows;
