@@ -19,7 +19,7 @@ namespace gpugrad
 		GpuArena(GpuTrainingContext* context, uint32_t start, size_t capacity, size_t numWindows) :
 			context(context),
 			bottom(start),
-			top(start + (uint32_t)capacity),
+			top(AlignDown(start + (uint32_t)capacity)),	// scratch buffers count down from here
 			numWindows(numWindows)
 		{
 		}
@@ -100,6 +100,11 @@ namespace gpugrad
 		static uint32_t Align(uint32_t numFloats)
 		{
 			return (numFloats + 15) & ~15u;
+		}
+
+		static uint32_t AlignDown(uint32_t offset)
+		{
+			return offset & ~15u;
 		}
 
 		GpuTrainingContext* context;

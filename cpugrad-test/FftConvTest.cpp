@@ -55,7 +55,7 @@ public:
 	}
 
 private:
-	BatchBufferArenaT<float> arena{ 1 };
+	BatchBufferArenaT<float> arena;
 	std::vector<std::pair<float*, size_t>> gradients;
 };
 

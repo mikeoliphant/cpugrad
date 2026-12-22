@@ -162,7 +162,7 @@ namespace cpugrad
 					// Threads beyond the number of physical cores aren't pinned, so the system can run them wherever there's room
 					const std::optional<uint32_t> coreID = (w < coreIds.size()) ? std::optional<uint32_t>(coreIds[w]) : std::nullopt;
 
-					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreID, trainingSize, createModel()));
+					modelTrainerWorkers.emplace_back(std::make_unique<TrainerWorkerT<T, ModelType>>(coreID, createModel()));
 				}
 
 				mainWorker = modelTrainerWorkers[0].get();
@@ -993,11 +993,10 @@ namespace cpugrad
 	{
 		public:
 			// coreID: the core to pin the worker's thread to, or none to leave it unpinned
-			TrainerWorkerT(std::optional<uint32_t> coreID, size_t trainingSize, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
+			TrainerWorkerT(std::optional<uint32_t> coreID, std::unique_ptr<ModelType> model = std::make_unique<ModelType>()) :
 				coreID(coreID),
 				modelBackprop(std::move(model)),
-				optimizer(),
-				bufferArena(modelBackprop->GetMaxScratchBufferSize(trainingSize))
+				optimizer()
 			{
 				this->modelBackprop->SetTrainingContext(static_cast<TrainingContextT<T>*>(this));
 			}
