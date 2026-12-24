@@ -26,9 +26,18 @@ namespace gpugrad
 	// than quarters (64): 12 vs 19 ms a step.
 	constexpr uint32_t WeightGradMaxSums = 128;
 
-	// The same for RADV, which puts arrays of more than 64 floats (256 bytes) in memory if they're indexed in a loop it
-	// doesn't unroll, however many registers are free
+	// The same for RADV. It put arrays of more than 64 floats (256 bytes) in memory when the kernel's loops over them weren't
+	// unrolled. They are now, but a higher limit hasn't been timed there.
 	constexpr uint32_t WeightGradMaxSumsRadv = 64;
+
+	// The limit in use: GpuTrainingContext::SetWeightGradMaxSums()'s, or the device's default
+	inline uint32_t WeightGradSumLimit(const GpuTrainingContext& context)
+	{
+		if (context.GetWeightGradMaxSums() > 0)
+			return context.GetWeightGradMaxSums();
+
+		return context.GetDevice().IsRadv() ? WeightGradMaxSumsRadv : WeightGradMaxSums;
+	}
 
 	// The output channels each workgroup of the weight-gradient kernel does: OUT_TILE in conv_weight_grad.comp. The
 	// largest divisor of outChannels that keeps the weight sums to maxSums.
@@ -188,10 +197,14 @@ namespace gpugrad
 		GpuTrainingContext* context = dOutput.GetContext();
 
 		const uint32_t numWindows = (uint32_t)context->GetNumWindows();
-		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels, context->GetDevice().IsRadv() ? WeightGradMaxSumsRadv : WeightGradMaxSums);
+		const uint32_t outTile = WeightGradOutTile(InChannels, OutChannels, WeightGradSumLimit(*context));
 		const uint32_t numTiles = OutChannels / outTile;
 		const uint32_t samplesPerThread = WeightGradSamplesPerThread(dOutput.GetNumCols(), numWindows, (uint32_t)kernelSize * numTiles,
 			outTile * InChannels);
+
+		// vec4 access where the channels and every offset involved allow it
+		const bool vecIn = ((InChannels % 4) == 0) && Vec4Aligned({ input.GetOffset(), input.GetWindowStride() });
+		const bool vecOut = ((OutChannels % 4) == 0) && ((outTile % 4) == 0) && Vec4Aligned({ dOutput.GetOffset(), dOutput.GetWindowStride() });
 
 		const uint32_t chunkSize = GroupSize * samplesPerThread;
 		const uint32_t numChunks = (uint32_t)((dOutput.GetNumCols() + chunkSize - 1) / chunkSize);
@@ -204,7 +217,8 @@ namespace gpugrad
 		} sumPush = { input.GetOffset(), input.GetWindowStride(), dOutput.GetOffset(), dOutput.GetWindowStride(), (uint32_t)dOutput.GetNumCols(),
 			partials, numChunks };
 
-		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad", { InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, samplesPerThread, outTile },
+		context->DispatchWeightGradient({ context->RangeOf(input), context->RangeOf(dOutput) }, "conv_weight_grad",
+			{ InChannels, OutChannels, (uint32_t)kernelSize, (uint32_t)dilation, doBias, samplesPerThread, outTile, vecIn, vecOut },
 			sumPush, numChunks, numWindows, (uint32_t)kernelSize * numTiles);
 	}
 

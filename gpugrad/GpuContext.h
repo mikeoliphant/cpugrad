@@ -159,6 +159,22 @@ namespace gpugrad
 			recording = Recording::None;
 		}
 
+		// The most weight sums each thread of the weight-gradient kernel keeps (see WeightGradSumLimit() in GpuConvKernels.h).
+		// 0: the device's default. Which is fastest depends on the GPU and its driver. The results are the same but for
+		// rounding. Not while recording.
+		void SetWeightGradMaxSums(uint32_t maxSums)
+		{
+			weightGradMaxSums = maxSums;
+
+			// What was recorded has the other tiling
+			recording = Recording::None;
+		}
+
+		uint32_t GetWeightGradMaxSums() const
+		{
+			return weightGradMaxSums;
+		}
+
 		GpuArena& GetBufferArena()
 		{
 			return arena;
@@ -861,6 +877,7 @@ namespace gpugrad
 		bool barrierPending = false;
 		bool fullBarriers = false;
 		bool uniformWeights = false;
+		uint32_t weightGradMaxSums = 0;
 
 		struct GradientReduce
 		{

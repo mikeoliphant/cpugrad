@@ -78,6 +78,8 @@ namespace gpugrad
 			// The convolution weights in uniform buffers, for comparing
 			if (const char* uniformWeights = std::getenv("CPUGRAD_GPU_UNIFORM_WEIGHTS"))
 				context.SetUniformWeights(std::atoi(uniformWeights) != 0);
+
+			SetWeightGradMaxSums(0);
 		}
 
 		~GpuMiniBatchTrainerT() override
@@ -102,6 +104,21 @@ namespace gpugrad
 			context.SetUniformWeights(uniform);
 		}
 
+		// See GpuTrainingContext::SetWeightGradMaxSums(). The environment variable, for comparing, comes first.
+		void SetWeightGradMaxSums(uint32_t maxSums)
+		{
+			if (const char* fromEnvironment = std::getenv("CPUGRAD_GPU_WEIGHT_GRAD_SUMS"))
+				maxSums = (uint32_t)std::max(0, std::atoi(fromEnvironment));
+
+			context.SetWeightGradMaxSums(maxSums);
+		}
+
+		// The limit in use, whether it was set or is the device's default
+		uint32_t GetWeightGradSumLimit() const
+		{
+			return WeightGradSumLimit(context);
+		}
+
 		// Times every kernel from the next step, with a barrier after each (so none overlap, and steps are slower), or
 		// stops. The times start from zero.
 		void SetKernelTiming(bool enable)
@@ -111,6 +128,28 @@ namespace gpugrad
 			context.ResetKernelTimes();
 
 			recordedStep.reset();
+		}
+
+		// Keeps each step's time on the GPU from the next step, or stops
+		void SetStepTiming(bool enable)
+		{
+			stepTiming = enable;
+
+			stepGpuMicroseconds.clear();
+		}
+
+		// The median since SetStepTiming(), in milliseconds. 0 if the device has no timestamps. Only for losses that run on
+		// the GPU.
+		double GetGpuStepMs() const
+		{
+			if (stepGpuMicroseconds.empty())
+				return 0;
+
+			std::vector<double> sorted = stepGpuMicroseconds;
+
+			std::sort(sorted.begin(), sorted.end());
+
+			return sorted[sorted.size() / 2] / 1000;
 		}
 
 		// By kernel, in all since SetKernelTiming(). Empty if the device has no timestamps.
@@ -267,7 +306,7 @@ namespace gpugrad
 
 				Mark(Phase::Record);
 
-				profile.gpuFirst += context.Resubmit();
+				AddGpuTime(context.Resubmit());
 
 				Mark(Phase::Submit);
 
@@ -315,7 +354,7 @@ namespace gpugrad
 
 				Mark(Phase::Record);
 
-				profile.gpuFirst += context.Submit();
+				AddGpuTime(context.Submit());
 
 				recordedStep = step;
 
@@ -403,6 +442,15 @@ namespace gpugrad
 			Clock::time_point last;
 			Clock::time_point stepEnd;
 		};
+
+		// A whole step's, with the loss on the GPU
+		void AddGpuTime(double microseconds)
+		{
+			profile.gpuFirst += microseconds;
+
+			if (stepTiming)
+				stepGpuMicroseconds.push_back(microseconds);
+		}
 
 		void StartStep()
 		{
@@ -638,5 +686,8 @@ namespace gpugrad
 		bool blocksChecked = false;
 
 		StepProfile profile;
+
+		bool stepTiming = false;
+		std::vector<double> stepGpuMicroseconds;
 	};
 }
