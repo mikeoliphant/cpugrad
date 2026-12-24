@@ -20,6 +20,14 @@ layout(std430, binding = 0) buffer Arena
 	float arena[];
 };
 
+// Same as writing to arena[]. A kernel that uses the read-only views below, but not Load4() or Store4(), has to write with
+// this: on Macs, MoltenVK casts all the views from the first one the kernel mentions (functions here come before main()),
+// and Metal won't compile a cast from a restrict view to one that isn't.
+void Store(uint offset, float value)
+{
+	arena[offset] = value;
+}
+
 // The arena's memory as vec4s: Load4() and Store4() read and write 4 floats at once, from an offset that is a multiple
 // of 4 (kernels have VEC specialization constants for this, which the host sets only when every offset involved is)
 layout(std430, binding = 0) buffer Arena4

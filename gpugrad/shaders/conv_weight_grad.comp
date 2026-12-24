@@ -167,6 +167,6 @@ void main()
 		const uint destination = (j < TILE_WEIGHTS) ? (k * TAP_WEIGHTS + (j / OUT_TILE) * OUT + outStart + (j % OUT_TILE))
 			: (K * TAP_WEIGHTS + outStart + (j - TILE_WEIGHTS));
 
-		arena[partialBase + destination] = total;
+		Store(partialBase + destination, total);
 	}
 }
