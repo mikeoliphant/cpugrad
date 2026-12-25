@@ -30,11 +30,18 @@ namespace gpugrad
 	// unrolled. They are now, but a higher limit hasn't been timed there.
 	constexpr uint32_t WeightGradMaxSumsRadv = 64;
 
+	// The same for Apple's GPUs. On an M2 Max (2026-12), the kernel took 4.6 ms a step at 8 x 8 channels with this, and 35.9
+	// with 128.
+	constexpr uint32_t WeightGradMaxSumsApple = 32;
+
 	// The limit in use: GpuTrainingContext::SetWeightGradMaxSums()'s, or the device's default
 	inline uint32_t WeightGradSumLimit(const GpuTrainingContext& context)
 	{
 		if (context.GetWeightGradMaxSums() > 0)
 			return context.GetWeightGradMaxSums();
+
+		if (context.GetDevice().IsApple())
+			return WeightGradMaxSumsApple;
 
 		return context.GetDevice().IsRadv() ? WeightGradMaxSumsRadv : WeightGradMaxSums;
 	}
